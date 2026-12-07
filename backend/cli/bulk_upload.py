@@ -3,14 +3,18 @@
 CLI utility for bulk uploading and processing form images directly via the LLM gateway.
 
 Usage:
-    python -m backend.cli.bulk_upload --directory ./bridge_images
-    python -m backend.cli.bulk_upload --directory ./bridge_images --recursive
-    python -m backend.cli.bulk_upload --directory ./bridge_images --skip-existing
-    python -m backend.cli.bulk_upload --file ./bridge_images/form_001.png --form-type ITF
-    python -m backend.cli.bulk_upload --directory ./bridge_images --concurrency 5 --max-retries 4
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --skip-existing
+    python -m backend.cli.bulk_upload --file /opt/bridge_images/form_001.png --form-type ITF
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --concurrency 5 --max-retries 4
     python -m backend.cli.bulk_upload --file /opt/bridge_images/NAR_72001218_page_1.png --form-type NAR --max-retries 3
-    python -m backend.cli.bulk_upload --directory ./bridge_images --audit --skip-existing
-    python -m backend.cli.bulk_upload --directory ./bridge_images --temperature 0.5 --skip-existing
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --audit --skip-existing
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --temperature 0.5 --skip-existing
+
+    for T in 0.25 0.5 0.75 1.0; do
+        python -m cli.bulk_upload --directory /opt/bridge_images --temperature $T --skip-existing --max-retries 3
+    done
 
 Temperature-sweep error analysis (--temperature T):
     Runs QWEN_MODEL_COMPARE exactly like --audit, but with explicit sampling
