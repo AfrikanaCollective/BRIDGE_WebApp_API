@@ -10,6 +10,22 @@ Usage:
     python -m backend.cli.bulk_upload --directory ./bridge_images --concurrency 5 --max-retries 4
     python -m backend.cli.bulk_upload --file /opt/bridge_images/NAR_72001218_page_1.png --form-type NAR --max-retries 3
     python -m backend.cli.bulk_upload --directory ./bridge_images --audit --skip-existing
+    python -m backend.cli.bulk_upload --directory ./bridge_images --temperature 0.5 --skip-existing
+
+Temperature-sweep error analysis (--temperature T):
+    Runs QWEN_MODEL_COMPARE exactly like --audit, but with explicit sampling
+    options and into a separate MongoDB database and MinIO bucket per
+    temperature (e.g. <audit_db>_t050 / <audit-bucket>-t050). Production and
+    the existing audit DB/bucket are never written. Run once per
+    temperature; --skip-existing makes a run resumable. Requires the gateway
+    (qwen-api-service) to accept temperature/top_k/top_p/seed on
+    /generate-with-image; responses from a gateway that ignores them are
+    rejected.
+
+        for T in 0.25 0.5 0.75 1.0; do
+            python -m backend.cli.bulk_upload --directory ./bridge_images \\
+                --temperature $T --skip-existing --concurrency 3
+        done
 """
 
 import sys
@@ -410,9 +426,18 @@ class BulkUploadCLI:
         max_retries: int,
         prompts_dir: Optional[str] = None,
         audit: bool = False,
+        temperature: Optional[float] = None,
+        top_k: int = 40,
+        top_p: float = 1.0,
+        seed: Optional[int] = 42,
     ) -> None:
         """Initialise services, run processing, and always close services."""
-        if audit:
+        if temperature is not None:
+            # Implies the audit profile; must also happen before _init_services.
+            settings.apply_temperature_profile(
+                temperature, top_k=top_k, top_p=top_p, seed=seed
+            )
+        elif audit:
             # Must happen before _init_services: clients and services read
             # db/bucket names when they are constructed.
             settings.apply_audit_profile()
@@ -528,6 +553,38 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
         "and the audit MinIO bucket. Responses served by any other model are rejected."
     ),
 )
+@click.option(
+    "--temperature",
+    type=click.FloatRange(0.0, 2.0),
+    default=None,
+    help=(
+        "Temperature-sweep error analysis: QWEN_MODEL_COMPARE (implies --audit) "
+        "with this sampling temperature, written to a per-temperature MongoDB "
+        "database and MinIO bucket (<audit_db>_tNNN / <audit-bucket>-tNNN). "
+        "At most two decimal places."
+    ),
+)
+@click.option(
+    "--top-k",
+    type=click.IntRange(min=1),
+    default=40,
+    show_default=True,
+    help="Sampling top_k for --temperature runs (1 = greedy: temperature would have no effect)",
+)
+@click.option(
+    "--top-p",
+    type=click.FloatRange(0.0, 1.0, min_open=True),
+    default=1.0,
+    show_default=True,
+    help="Sampling top_p for --temperature runs (1.0 = no nucleus truncation)",
+)
+@click.option(
+    "--seed",
+    type=int,
+    default=42,
+    show_default=True,
+    help="Sampling seed for --temperature runs (fixed -> reproducible draws)",
+)
 def bulk_upload(
     directory: Optional[str],
     file: Optional[str],
@@ -538,6 +595,10 @@ def bulk_upload(
     max_retries: int,
     prompts_dir: Optional[str],
     audit: bool,
+    temperature: Optional[float],
+    top_k: int,
+    top_p: float,
+    seed: int,
 ) -> None:
     """
     Bulk process form images directly via the LLM gateway.
@@ -554,6 +615,9 @@ def bulk_upload(
 
         # Audit run with QWEN_MODEL_COMPARE into the audit DB/bucket
         python -m backend.cli.bulk_upload --directory ./bridge_images --audit --skip-existing
+
+        # Temperature-sweep run (QWEN_MODEL_COMPARE, own DB/bucket for T=0.5)
+        python -m backend.cli.bulk_upload --directory ./bridge_images --temperature 0.5 --skip-existing
     """
     if not directory and not file:
         click.echo("❌ Error: Must provide either --directory or --file")
@@ -562,6 +626,16 @@ def bulk_upload(
     if directory and file:
         click.echo("❌ Error: Cannot provide both --directory and --file")
         sys.exit(1)
+
+    if temperature is None and (top_k, top_p, seed) != (40, 1.0, 42):
+        click.echo("❌ Error: --top-k/--top-p/--seed only apply together with --temperature")
+        sys.exit(1)
+    if temperature is not None:
+        try:
+            settings.temperature_tag(temperature)
+        except ValueError as e:
+            click.echo(f"❌ Error: --temperature: {e}")
+            sys.exit(1)
 
     cli = BulkUploadCLI()
 
@@ -577,6 +651,10 @@ def bulk_upload(
                 max_retries=max_retries,
                 prompts_dir=prompts_dir,
                 audit=audit,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                seed=seed,
             )
         )
     except KeyboardInterrupt:

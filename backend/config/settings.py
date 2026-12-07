@@ -4,7 +4,7 @@ Application settings loaded from environment variables and .env file.
 import ssl
 import json
 import logging
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pathlib import Path
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings
@@ -113,6 +113,13 @@ class Settings(BaseSettings):
     # any LLM response served by a model other than QWEN_MODEL (i.e. a
     # gateway failover to a different model), so it never enters the audit DB.
     AUDIT_PROFILE_ACTIVE: bool = Field(default=False)
+    # Set by apply_temperature_profile() (CLI `--temperature`). When set,
+    # FormProcessor sends these as extra form fields to /generate-with-image
+    # and rejects any response whose echoed metrics.sampling differs (an
+    # older gateway silently ignores unknown fields and decodes greedily).
+    # None -> no fields sent -> gateway defaults (temperature=0, top_k=1,
+    # top_p=1, seed=42), i.e. production behaviour.
+    LLM_SAMPLING_OPTIONS: Optional[Dict[str, Any]] = Field(default=None)
 
     # ==================== File Upload ====================
     MAX_FILE_SIZE: int = Field(default=15 * 1024 * 1024)  # 15MB
@@ -597,8 +604,7 @@ class Settings(BaseSettings):
                 "(add it to backend/.env, e.g. QWEN_MODEL_COMPARE=qwen3.6:35b)"
             )
 
-        audit_db = (self.MONGODB_DB_NAME_AUDIT or "").strip() or f"{self.MONGODB_DB_NAME}_audit"
-        audit_bucket = (self.MINIO_BUCKET_NAME_AUDIT or "").strip() or f"{self.MINIO_BUCKET_NAME}-audit"
+        audit_db, audit_bucket = self._audit_names()
 
         if audit_db == self.MONGODB_DB_NAME:
             raise ValueError(
@@ -628,6 +634,103 @@ class Settings(BaseSettings):
         self.MONGODB_DB_NAME = audit_db
         self.MINIO_BUCKET_NAME = audit_bucket
         self.AUDIT_PROFILE_ACTIVE = True
+
+    def _audit_names(self) -> tuple:
+        """(audit MongoDB db, audit MinIO bucket) derived from the production
+        names. Only meaningful before apply_audit_profile() mutates them."""
+        audit_db = (self.MONGODB_DB_NAME_AUDIT or "").strip() or f"{self.MONGODB_DB_NAME}_audit"
+        audit_bucket = (self.MINIO_BUCKET_NAME_AUDIT or "").strip() or f"{self.MINIO_BUCKET_NAME}-audit"
+        return audit_db, audit_bucket
+
+    # ==================== TEMPERATURE PROFILE ====================
+    # Temperature-sweep error analysis: the audit profile (QWEN_MODEL_COMPARE,
+    # served-model check) plus explicit sampling options, writing to one
+    # MongoDB database and MinIO bucket PER TEMPERATURE. Records are upserted
+    # by image_filename, so temperatures must never share a destination.
+    # Neither production nor the existing audit DB/bucket is ever written.
+
+    @staticmethod
+    def temperature_tag(temperature: float) -> str:
+        """Name-safe tag for a temperature: 0.25 -> 't025', 1.0 -> 't100'.
+
+        Raises:
+            ValueError: outside [0, 2] or more than two decimal places
+                (two temperatures must never map to the same tag).
+        """
+        if not 0.0 <= temperature <= 2.0:
+            raise ValueError(f"temperature must be within [0, 2], got {temperature}")
+        hundredths = round(temperature * 100)
+        if abs(hundredths - temperature * 100) > 1e-6:
+            raise ValueError(
+                f"temperature must have at most two decimal places, got {temperature}"
+            )
+        return f"t{hundredths:03d}"
+
+    def temperature_profile_names(self, temperature: float) -> tuple:
+        """(MongoDB db, MinIO bucket) for a temperature-sweep run, without
+        mutating settings. e.g. 0.25 -> ('<audit_db>_t025', '<audit-bucket>-t025').
+
+        Raises:
+            RuntimeError: if a profile was already applied (names would be
+                derived from already-swapped values).
+        """
+        if self.AUDIT_PROFILE_ACTIVE:
+            raise RuntimeError(
+                "temperature_profile_names() must be called before any profile is applied"
+            )
+        tag = self.temperature_tag(temperature)
+        audit_db, audit_bucket = self._audit_names()
+        return f"{audit_db}_{tag}", f"{audit_bucket}-{tag}"
+
+    def apply_temperature_profile(
+        self,
+        temperature: float,
+        top_k: int = 40,
+        top_p: float = 1.0,
+        seed: Optional[int] = 42,
+    ) -> None:
+        """
+        Switch this settings instance to a temperature-sweep profile, in place.
+
+        Same constraints as apply_audit_profile() (call before any client or
+        service is constructed). Applies the audit profile (model swap +
+        served-model check), then points MongoDB/MinIO at the per-temperature
+        destination and sets LLM_SAMPLING_OPTIONS.
+
+        top_k defaults to 40 (Ollama's own default) because the gateway's
+        default top_k=1 is greedy decoding: temperature would have no effect.
+        At temperature 0 decoding is greedy regardless of top_k/top_p, so a
+        T=0 run is equivalent to the existing audit run.
+        """
+        if self.AUDIT_PROFILE_ACTIVE:
+            raise RuntimeError("apply_temperature_profile() called after a profile was applied")
+        if top_k < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k}")
+        if not 0.0 < top_p <= 1.0:
+            raise ValueError(f"top_p must be within (0, 1], got {top_p}")
+
+        temp_db, temp_bucket = self.temperature_profile_names(temperature)
+        prod_db, prod_bucket = self.MONGODB_DB_NAME, self.MINIO_BUCKET_NAME
+        audit_db, audit_bucket = self._audit_names()
+        if temp_db in (prod_db, audit_db) or temp_bucket in (prod_bucket, audit_bucket):
+            raise ValueError(
+                f"Temperature destination {temp_db}/{temp_bucket} collides with "
+                f"the production or audit destination"
+            )
+
+        self.apply_audit_profile()
+        self.MONGODB_DB_NAME = temp_db
+        self.MINIO_BUCKET_NAME = temp_bucket
+        self.LLM_SAMPLING_OPTIONS = {
+            "temperature": float(temperature),
+            "top_k": int(top_k),
+            "top_p": float(top_p),
+            "seed": seed,
+        }
+        logger.info("🌡️  Temperature profile ACTIVE")
+        logger.info(f"   Sampling: {self.LLM_SAMPLING_OPTIONS}")
+        logger.info(f"   MongoDB:  {audit_db} -> {temp_db}")
+        logger.info(f"   MinIO:    {audit_bucket} -> {temp_bucket}")
 
     def is_production(self) -> bool:
         """Check if running in production environment."""

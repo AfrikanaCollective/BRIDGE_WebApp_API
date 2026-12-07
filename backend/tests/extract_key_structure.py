@@ -28,6 +28,16 @@ Usage:
     python extract_key_structure.py --reprocess           # production, post-processing re-run
     python extract_key_structure.py --audit --reprocess   # audit, post-processing re-run
 
+    # Temperature-sweep error analysis (after `bulk_upload --temperature T` runs):
+    python extract_key_structure.py --temperatures 0 0.25 0.5 0.75 1.0
+
+--temperatures reads one database per temperature (T=0 from the existing
+audit run by default, see --t0-source), re-runs the current post-processing
+on every stored raw_json, and writes per temperature llm_dataset_tNNN.json
+(cleaned), llm_dataset_raw_tNNN.json (raw) and llm_metrics_tNNN.json, plus
+llm_dataset_temperatures.json linking each field to its raw and cleaned value
+at every temperature. See export_temperature_datasets().
+
 --reprocess re-runs the CURRENT post-model processing (form agents) on each
 record's stored raw model output (`raw_json`) instead of using the stored
 `cleaned_json`/`coverage`/`completeness`. Use it on both databases so the two
@@ -178,6 +188,281 @@ async def _reprocess_documents(docs):
           f"({failed} without raw_json/form_type kept as stored)")
 
 
+# ==================== Temperature-sweep error analysis ====================
+# Gateway sampling defaults, i.e. what every record without an echoed
+# metrics.sampling (the existing audit / production runs) was decoded with.
+GATEWAY_DEFAULT_SAMPLING = {"temperature": 0.0, "top_k": 1, "top_p": 1.0, "seed": 42}
+
+
+def _temperature_key(temperature: float) -> str:
+    """JSON key for a temperature: 0.0 -> '0', 0.25 -> '0.25', 1.0 -> '1'."""
+    return f"{temperature:g}"
+
+
+def _agent_input_markdown(raw_json: Any) -> str:
+    """Rebuild exactly the markdown FormProcessor._process_with_agent feeds the
+    agent from a stored raw_json (a JSON string of the parsed model output)."""
+    try:
+        parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    except json.JSONDecodeError:
+        parsed = {"response": raw_json}
+    if isinstance(parsed, dict):
+        return "\n```json\n" + json.dumps(parsed, indent=2) + "\n```\n"
+    return f"\n{raw_json}\n"
+
+
+def _schema_key_map(agent) -> Dict[str, str]:
+    """key_token(schema key) -> canonical cleaned key. Same mapping as
+    BaseAgent._normalize_field_names."""
+    mapping: Dict[str, str] = {}
+    for schema_key, field_def in agent._get_all_schema_fields().items():
+        desc = field_def.get("description", "")
+        canon = agent._key_token(desc) if desc else agent._key_token(schema_key)
+        mapping[agent._key_token(schema_key)] = canon
+    return mapping
+
+
+def _verbatim_raw_values(agent, content: str) -> Dict[str, Any]:
+    """Model output values, verbatim, keyed by canonical cleaned key.
+
+    Runs only the agent's key/structure steps (JSON extraction, structure
+    normalisation, flattening, ticked-option expansion, section-prefix key
+    repair) and none of the value-changing ones (unit stripping, option-key
+    collapsing, parity split, N/A skipping, type conversion, NAR page-2
+    mass-positive diagnosis filter). Fields the model only expressed through
+    several keys (e.g. "Fever Y"/"Fever N", "Parity" -> live/dead) are absent
+    here; callers fall back to the agent's normalized_data for those.
+    """
+    # The NAR mass-positive filter nullifies values: a cleaning step, not raw.
+    if hasattr(agent, "_filter_diagnosis_false_positives"):
+        agent._filter_diagnosis_false_positives = lambda data: data
+
+    form_data = agent._extract_json_from_markdown(content)
+    if form_data:
+        form_data = agent._normalize_json_structure(form_data)
+    if not form_data:
+        form_data = agent._parse_text_form_data(content)
+    if not form_data:
+        return {}
+    form_data = agent._flatten_nested_json(form_data)
+    form_data = agent._expand_ticked_option_keys(form_data)
+    form_data = agent._fix_prefixed_keys(form_data)
+
+    key_map = _schema_key_map(agent)
+    raw: Dict[str, Any] = {}
+    for key, value in form_data.items():
+        canon = key_map.get(agent._key_token(key))
+        if canon and canon not in raw:
+            raw[canon] = value
+    return raw
+
+
+async def _analyse_document(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Re-run the current post-model processing on one stored record and
+    return its raw and cleaned values keyed by canonical field name."""
+    import tempfile
+    from services.form_processor import FormProcessor
+
+    image_filename = doc["image_filename"]
+    form_type = doc["form_type"]
+    page_number = (
+        doc.get("page_number")
+        or FormProcessor.extract_page_number(Path(image_filename))
+        or 1
+    )
+    agent_class = FormProcessor.get_agent_for_form_type(form_type)
+    content = _agent_input_markdown(doc.get("raw_json"))
+
+    # Full agent pipeline, invoked as FormProcessor._process_with_agent does.
+    agent = agent_class(page_number)
+    with tempfile.TemporaryDirectory() as tmp:
+        md_path = Path(tmp) / f"{form_type.lower()}_{Path(image_filename).stem}.md"
+        md_path.write_text(content, encoding="utf-8")
+        for method in ("process_itf_file", "process_nar_file", "process_file"):
+            if hasattr(agent, method):
+                result = await getattr(agent, method)(str(md_path))
+                break
+
+    ok = result.get("status") == "success"
+    cleaned_sections = (
+        (result.get("sections") or result.get("data") or result.get("cleaned_data") or {})
+        if ok else {}
+    )
+    coverage = result.get("coverage") if ok else None
+    normalized = (result.get("normalized_data") or {}) if ok else {}
+    verbatim = _verbatim_raw_values(agent_class(page_number), content)
+
+    return {
+        "page_number": page_number,
+        "status": "failed" if not ok or coverage == 0.0 else "success",
+        "coverage": coverage,
+        "completeness": result.get("completeness") if ok else None,
+        "cleaned": flatten_cleaned_json(cleaned_sections) if isinstance(cleaned_sections, dict) else {},
+        "normalized": normalized,
+        "verbatim": verbatim,
+    }
+
+
+def _json_safe(value: Any) -> Any:
+    """Agents may produce dates/sets etc.; keep the export JSON-serialisable."""
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
+def export_temperature_datasets(args) -> None:
+    """Build the temperature-sweep error-analysis datasets.
+
+    For each temperature, reads its MongoDB database (read-only), re-runs the
+    current agents on every stored raw_json, and writes:
+
+      llm_dataset_<tag>.json      {image_filename: {field: cleaned value}}
+                                  (success pages; same shape as llm_dataset.json)
+      llm_dataset_raw_<tag>.json  {image_filename: {field: raw value}}
+      llm_metrics_<tag>.json      per-page timing/token metrics + sampling
+
+    and one combined file (--temperature-output) linking every field to its
+    values at every temperature:
+
+      {"temperatures": {"0.5": {db, sampling, pages, ...}},
+       "pages":  {image_filename: {form_type, page_number,
+                                   runs: {"0.5": {status, coverage, completeness}}}},
+       "fields": {image_filename: {field: {"0.5": {raw, raw_derived, cleaned}}}}}
+
+    raw is the model's verbatim value; for fields the model only expressed
+    across several keys, it is the agent's pre-type-conversion value and
+    raw_derived is true. cleaned is the final cleaned_json value (None when
+    the field was dropped, e.g. "N/A").
+    """
+    for name in ("agents", "services.form_processor"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+    temperatures = sorted(set(args.temperatures))
+    client = MongoClient(settings.get_mongodb_uri())
+
+    combined: Dict[str, Any] = {"temperatures": {}, "pages": {}, "fields": {}}
+
+    for temperature in temperatures:
+        tkey = _temperature_key(temperature)
+        tag = settings.temperature_tag(temperature)
+        if temperature == 0.0 and args.t0_source == "audit":
+            db_name = settings._audit_names()[0]
+        else:
+            db_name = settings.temperature_profile_names(temperature)[0]
+        coll = client[db_name][args.collection or settings.MONGODB_DB_COLLECTION]
+        docs = list(coll.find({}, DOCUMENT_PROJECTION))
+        print(f"[T={tkey}] {db_name}: {len(docs)} document(s)")
+        if not docs:
+            print(f"   ⚠️  no documents - skipped (has bulk_upload --temperature {tkey} run?)")
+            continue
+
+        cleaned_ds: Dict[str, Any] = {}
+        raw_ds: Dict[str, Any] = {}
+        metrics_ds: Dict[str, Any] = {}
+        sampling_seen = defaultdict(int)
+        unanalysable = 0
+
+        for i, doc in enumerate(docs, 1):
+            image_filename = doc.get("image_filename")
+            if not image_filename or not doc.get("form_type") or not doc.get("raw_json"):
+                unanalysable += 1
+                continue
+
+            llm_metrics = doc.get("metrics") or {}
+            sampling = llm_metrics.get("sampling") or GATEWAY_DEFAULT_SAMPLING
+            sampling_seen[json.dumps(sampling, sort_keys=True)] += 1
+            if sampling.get("temperature") != temperature:
+                print(f"   ⚠️  {image_filename}: stored temperature "
+                      f"{sampling.get('temperature')} != {tkey} - skipped")
+                unanalysable += 1
+                continue
+
+            analysis = asyncio.run(_analyse_document(doc))
+
+            raw_values: Dict[str, Any] = {}
+            raw_derived: Dict[str, bool] = {}
+            for field in set(analysis["verbatim"]) | set(analysis["normalized"]):
+                if field in analysis["verbatim"]:
+                    raw_values[field] = analysis["verbatim"][field]
+                    raw_derived[field] = False
+                else:
+                    raw_values[field] = analysis["normalized"][field]
+                    raw_derived[field] = True
+
+            if analysis["status"] == "success":
+                cleaned_ds[image_filename] = {k: _json_safe(v) for k, v in analysis["cleaned"].items()}
+            raw_ds[image_filename] = {k: _json_safe(v) for k, v in raw_values.items()}
+
+            prompt_tokens = llm_metrics.get("prompt_eval_count")
+            completion_tokens = llm_metrics.get("eval_count")
+            metrics_ds[image_filename] = {
+                "form_type": doc.get("form_type"),
+                "page_number": analysis["page_number"],
+                "temperature": temperature,
+                "sampling": sampling,
+                "status": analysis["status"],
+                "model": doc.get("model"),
+                "backend_used": llm_metrics.get("backend_used"),
+                "processing_time_llm_seconds": doc.get("processing_time_llm_seconds"),
+                "gateway_latency_ms": llm_metrics.get("latency_ms"),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "done_reason": llm_metrics.get("done_reason"),
+                "coverage": analysis["coverage"],
+                "completeness": analysis["completeness"],
+            }
+
+            page = combined["pages"].setdefault(
+                image_filename,
+                {"form_type": doc.get("form_type"), "page_number": analysis["page_number"], "runs": {}},
+            )
+            page["runs"][tkey] = {
+                "status": analysis["status"],
+                "coverage": analysis["coverage"],
+                "completeness": analysis["completeness"],
+                "done_reason": llm_metrics.get("done_reason"),
+            }
+            fields = combined["fields"].setdefault(image_filename, {})
+            for field in set(raw_values) | set(analysis["cleaned"]):
+                fields.setdefault(field, {})[tkey] = {
+                    "raw": _json_safe(raw_values.get(field)),
+                    "raw_derived": raw_derived.get(field, False),
+                    "cleaned": _json_safe(analysis["cleaned"].get(field)),
+                }
+
+            if i % 500 == 0:
+                print(f"   ...analysed {i}/{len(docs)}")
+
+        for name, data in (
+            (f"llm_dataset_{tag}.json", cleaned_ds),
+            (f"llm_dataset_raw_{tag}.json", raw_ds),
+            (f"llm_metrics_{tag}.json", metrics_ds),
+        ):
+            with open(SCRIPT_DIR / name, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+
+        combined["temperatures"][tkey] = {
+            "db": db_name,
+            "tag": tag,
+            "documents": len(docs),
+            "analysed": len(metrics_ds),
+            "success_pages": len(cleaned_ds),
+            "unanalysable": unanalysable,
+            "sampling": [json.loads(s) for s in sampling_seen],
+        }
+        print(f"   analysed {len(metrics_ds)} ({len(cleaned_ds)} success, "
+              f"{unanalysable} skipped) -> llm_dataset_{tag}.json, "
+              f"llm_dataset_raw_{tag}.json, llm_metrics_{tag}.json")
+
+    with open(SCRIPT_DIR / args.temperature_output, "w", encoding="utf-8") as f:
+        json.dump(combined, f, indent=2, ensure_ascii=False)
+    print(f"Combined dataset ({len(combined['fields'])} page(s), "
+          f"{len(combined['temperatures'])} temperature(s)) -> {args.temperature_output}")
+    client.close()
+
+
 def load_documents(coll, reprocess: bool = False):
     """Load every document once; optionally re-run post-processing on it."""
     docs = list(coll.find({}, DOCUMENT_PROJECTION))
@@ -241,7 +526,42 @@ def main():
             "(default: llm_metrics[_audit].json)"
         ),
     )
+    parser.add_argument(
+        "--temperatures",
+        type=float,
+        nargs="+",
+        default=None,
+        metavar="T",
+        help=(
+            "Temperature-sweep error analysis: build raw + cleaned datasets for "
+            "these temperatures (e.g. 0 0.25 0.5 0.75 1.0) from the databases "
+            "written by `bulk_upload --temperature`. Always re-runs the current "
+            "post-processing on stored raw_json (read-only). Ignores --audit/"
+            "--reprocess/--db and the other output options."
+        ),
+    )
+    parser.add_argument(
+        "--t0-source",
+        choices=["audit", "temperature"],
+        default="audit",
+        help=(
+            "With --temperatures: where T=0 is read from. 'audit' (default) "
+            "reuses the existing --audit run (greedy decoding, same model); "
+            "'temperature' reads a `bulk_upload --temperature 0` run (<audit_db>_t000)"
+        ),
+    )
+    parser.add_argument(
+        "--temperature-output",
+        default="llm_dataset_temperatures.json",
+        help="With --temperatures: combined {image: {field: {temperature: {raw, cleaned}}}} output",
+    )
     args = parser.parse_args()
+
+    if args.temperatures is not None:
+        for t in args.temperatures:
+            settings.temperature_tag(t)  # validates range / precision
+        export_temperature_datasets(args)
+        return
 
     # Defaults are resolved after parsing so --audit can switch the DB name
     # (settings.apply_audit_profile mutates the shared settings instance).

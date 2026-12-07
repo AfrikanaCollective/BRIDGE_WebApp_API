@@ -481,6 +481,34 @@ class FormProcessor:
                     "retry_after": None,
                 }
 
+        # Temperature profile only: the gateway echoes the sampling options it
+        # applied in metrics.sampling. A gateway without sampling support
+        # silently ignores the extra form fields and decodes greedily, which
+        # would store a T=0 result under a T>0 label. Not retryable: the
+        # gateway must be updated first.
+        if settings.LLM_SAMPLING_OPTIONS:
+            applied = (result.get("metrics") or {}).get("sampling") or {}
+            mismatched = {
+                name: (wanted, applied.get(name))
+                for name, wanted in settings.LLM_SAMPLING_OPTIONS.items()
+                if wanted is not None and applied.get(name) != wanted
+            }
+            if mismatched:
+                logger.error(
+                    f"❌ Gateway did not apply the requested sampling options "
+                    f"(requested, applied): {mismatched} - result discarded"
+                )
+                return {
+                    "error": "Sampling options not applied by gateway",
+                    "details": (
+                        f"(requested, applied): {mismatched}. Update qwen-api-service "
+                        f"so /generate-with-image accepts temperature/top_k/top_p/seed."
+                    ),
+                    "status": None,
+                    "retryable": False,
+                    "retry_after": None,
+                }
+
         response_text = result.get("response", "")
         response_text = self.strip_markdown_code_blocks(response_text)
 
@@ -620,6 +648,11 @@ class FormProcessor:
                 data.add_field("image", f, filename=image_path.name)
                 data.add_field("prompt", prompt)
                 data.add_field("model", settings.QWEN_MODEL)
+                # Temperature-sweep runs only (settings.apply_temperature_profile);
+                # None in production, so no extra fields are sent.
+                for name, value in (settings.LLM_SAMPLING_OPTIONS or {}).items():
+                    if value is not None:
+                        data.add_field(name, str(value))
 
                 connector = aiohttp.TCPConnector(ssl=self.ssl_context)
                 timeout_obj = aiohttp.ClientTimeout(total=timeout)
