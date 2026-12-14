@@ -12,10 +12,6 @@ Usage:
     python -m backend.cli.bulk_upload --directory /opt/bridge_images --audit --skip-existing
     python -m backend.cli.bulk_upload --directory /opt/bridge_images --temperature 0.5 --skip-existing
 
-    for T in 0.25 0.5 0.75 1.0; do
-        python -m cli.bulk_upload --directory /opt/bridge_images --temperature $T --skip-existing --max-retries 3
-    done
-
 Temperature-sweep error analysis (--temperature T):
     Runs QWEN_MODEL_COMPARE exactly like --audit, but with explicit sampling
     options and into a separate MongoDB database and MinIO bucket per
@@ -27,7 +23,7 @@ Temperature-sweep error analysis (--temperature T):
     rejected.
 
         for T in 0.25 0.5 0.75 1.0; do
-            python -m backend.cli.bulk_upload --directory ./bridge_images \\
+            python -m backend.cli.bulk_upload --directory /opt/bridge_images \\
                 --temperature $T --skip-existing --concurrency 3
         done
 """
