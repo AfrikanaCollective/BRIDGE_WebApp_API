@@ -6,6 +6,7 @@ Usage:
     python -m backend.cli.bulk_upload --directory /opt/bridge_images
     python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive
     python -m backend.cli.bulk_upload --directory /opt/bridge_images --skip-existing
+    python -m backend.cli.bulk_upload --directory /opt/bridge_images --skip-existing --skip-failed
     python -m backend.cli.bulk_upload --file /opt/bridge_images/form_001.png --form-type ITF
     python -m backend.cli.bulk_upload --directory /opt/bridge_images --concurrency 5 --max-retries 4
     python -m backend.cli.bulk_upload --file /opt/bridge_images/NAR_72001218_page_1.png --form-type NAR --max-retries 3
@@ -205,6 +206,7 @@ class BulkUploadCLI:
         self,
         files: List[Path],
         form_type: Optional[str] = None,
+        skip_failed: bool = False,
     ) -> tuple[List[Path], List[Path]]:
         """
         Split `files` into (already processed, still to process) before any
@@ -212,7 +214,8 @@ class BulkUploadCLI:
         (e.g. ITF_page_1, NAR_page_1, NAR_page_2).
 
         A file counts as processed when a record with its name has status
-        "success"; "failed" records are retried. The name looked up is the one
+        "success"; files whose record is "failed" are retried, unless
+        `skip_failed` is set, in which case any existing record counts as done. The name looked up is the one
         FormProcessor stores: the file's resolved name (differs for symlinks).
         Files whose resolved name repeats (e.g. copies in subfolders under
         --recursive) are processed once.
@@ -240,14 +243,16 @@ class BulkUploadCLI:
             statuses = await self._db_statuses(list(by_name))
             success = {n for n, st in statuses.items() if "success" in st}
             failed = {n for n, st in statuses.items() if "success" not in st}
-            todo = [fp for n, fp in by_name.items() if n not in success]
-            existing.extend(fp for n, fp in by_name.items() if n in success)
+            done = success | failed if skip_failed else success
+            todo = [fp for n, fp in by_name.items() if n not in done]
+            existing.extend(fp for n, fp in by_name.items() if n in done)
             pending.extend(todo)
 
             db_success = await self._count_db_success(ft, page) if ft != "UNKNOWN" else 0
             logger.info(
                 f"   {label}: {len(group)} files ({len(ids)} unique IDs) | in DB: "
-                f"{len(success)} success, {len(failed)} failed | to process: {len(todo)} | "
+                f"{len(success)} success, {len(failed)} failed"
+                f"{' (skipped)' if skip_failed else ' (retried)'} | to process: {len(todo)} | "
                 f"DB success records with no file here: {max(db_success - len(success), 0)}"
             )
             if len(by_name) < len(group):
@@ -395,6 +400,7 @@ class BulkUploadCLI:
         directory: Path,
         recursive: bool = False,
         skip_existing: bool = False,
+        skip_failed: bool = False,
         form_type: Optional[str] = None,
         concurrency: int = 3,
         max_retries: int = 3,
@@ -402,6 +408,7 @@ class BulkUploadCLI:
         """Process all images in a directory with bounded concurrency."""
         logger.info(f"📁 Processing directory: {directory}")
         logger.info(f"   Recursive: {recursive} | Skip existing: {skip_existing} | "
+                    f"Skip failed: {skip_failed} | "
                     f"Concurrency: {concurrency} | Max retries: {max_retries}")
 
         files = self._find_image_files(
@@ -433,7 +440,9 @@ class BulkUploadCLI:
         if skip_existing:
             logger.info("🔎 Checking for already-processed files (by form type and page)...")
             await self._ensure_filename_index()
-            existing, to_process = await self._split_existing(files, form_type=form_type)
+            existing, to_process = await self._split_existing(
+                files, form_type=form_type, skip_failed=skip_failed
+            )
             self.results.extend(
                 UploadResult(file_path=fp, success=True, skipped=True, form_type=form_type)
                 for fp in existing
@@ -516,6 +525,7 @@ class BulkUploadCLI:
         concurrency: int,
         max_retries: int,
         prompts_dir: Optional[str] = None,
+        skip_failed: bool = False,
         audit: bool = False,
         temperature: Optional[float] = None,
         top_k: int = 40,
@@ -549,6 +559,7 @@ class BulkUploadCLI:
                     directory=Path(directory),
                     recursive=recursive,
                     skip_existing=skip_existing,
+                    skip_failed=skip_failed,
                     form_type=form_type,
                     concurrency=concurrency,
                     max_retries=max_retries,
@@ -616,6 +627,15 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
         "Skip files that already have a successful result in MongoDB. All files are "
         "checked up front (one form type/page group at a time, batched, via an "
         "index on image_filename) before any processing starts."
+    ),
+)
+@click.option(
+    "--skip-failed",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --skip-existing: also treat files whose record has status 'failed' "
+        "(nothing extracted) as done, instead of retrying them."
     ),
 )
 @click.option(
@@ -690,6 +710,7 @@ def bulk_upload(
     file: Optional[str],
     recursive: bool,
     skip_existing: bool,
+    skip_failed: bool,
     form_type: Optional[str],
     concurrency: int,
     max_retries: int,
@@ -727,6 +748,10 @@ def bulk_upload(
         click.echo("❌ Error: Cannot provide both --directory and --file")
         sys.exit(1)
 
+    if skip_failed and not skip_existing:
+        click.echo("❌ Error: --skip-failed only applies together with --skip-existing")
+        sys.exit(1)
+
     if temperature is None and (top_k, top_p, seed) != (40, 1.0, 42):
         click.echo("❌ Error: --top-k/--top-p/--seed only apply together with --temperature")
         sys.exit(1)
@@ -746,6 +771,7 @@ def bulk_upload(
                 file=file,
                 recursive=recursive,
                 skip_existing=skip_existing,
+                skip_failed=skip_failed,
                 form_type=form_type,
                 concurrency=concurrency,
                 max_retries=max_retries,
