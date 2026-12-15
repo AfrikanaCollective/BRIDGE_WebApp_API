@@ -575,7 +575,8 @@ class BaseAgent(ABC):
                     "", "N/A", "n/a", "NA", "na", "N/A + N/A",
                 } or val_str.upper() in {"UNCHECKED", "UNTICKED"} \
                         or self._is_empty_with_units(val_str) \
-                        or self._is_nothing_ticked(val_str):
+                        or self._is_nothing_ticked(val_str) \
+                        or self._BLANK_TEMPLATE.fullmatch(val_str):
                     logger.debug(
                         f"⏭️  Skipping N/A value: {raw_key} = {val_str}"
                     )
@@ -647,6 +648,11 @@ class BaseAgent(ABC):
             return "Unknown"
 
         enum_mapping = field_def.get("enum_mapping", {})
+        if enum_mapping and val_str not in enum_mapping:
+            # "NEG" / "pos": the model's capitalisation, not a different answer.
+            val_str = next(
+                (k for k in enum_mapping if k.lower() == val_str.lower()), val_str
+            )
         if enum_mapping and val_str in enum_mapping:
             raw_value = enum_mapping[val_str]
             val_str = str(raw_value).strip()
@@ -692,8 +698,13 @@ class BaseAgent(ABC):
             )
 
         if field_type == FieldType.ENUM:
-            valid_values = field_def.get("values", [])
-            if val_str not in valid_values:
+            # Some enums list no values (their answers come from
+            # enum_mapping instead): nothing to check against.
+            valid_values = field_def.get("values") or []
+            # A listed value may have been expanded by enum_mapping
+            # ("F" -> "Female", "Unkn" -> "Unknown"): that is still valid.
+            mapped_values = {str(enum_mapping[v]) for v in valid_values if v in enum_mapping}
+            if valid_values and val_str not in valid_values and val_str not in mapped_values:
                 logger.warning(
                     f"  ⚠️  Value '{val_str}' not in valid enum values "
                     f"{valid_values}"
@@ -763,6 +774,35 @@ class BaseAgent(ABC):
     _INLINE_TICKED = {"TICKED", "CHECKED", "X", "✓", "✔", "MARKED", "SELECTED"}
     _INLINE_UNTICKED = {"BLANK", "UNTICKED", "UNCHECKED", "EMPTY", "NOT TICKED", "NOT CHECKED"}
     _INLINE_PAIR = re.compile(r"\s*(?P<option>[^\[\],]+?)\s*\[(?P<mark>[^\[\]]+)\]\s*,?")
+    # The ticked option in brackets, then a tick word: "[Y]: CHECKED",
+    # "[CS]: checked", "[Neg] - ticked".
+    _BRACKETED_TICK = re.compile(
+        r"\[\s*(?P<option>[^\[\]]+?)\s*\]\s*[:\-–—=]?\s*"
+        r"(?:ticked|checked|marked|selected|✓|✔|x)",
+        re.IGNORECASE,
+    )
+    # The printed labels of the row, optionally one empty marker, then the
+    # ticked option named after a separator:
+    # "Pos Neg Unkn [Blank] - Neg ticked", "A B AB O Unkn - A ticked".
+    _LABELS_THEN_TICK = re.compile(
+        r"(?P<labels>[^\[\]]+?)\s*"
+        r"(?:\[\s*(?:blank|empty|unticked|unchecked)\s*\])?\s*[-–—:]\s*"
+        r"(?P<option>[^\[\]]+?)\s+(?:ticked|checked|marked|selected)",
+        re.IGNORECASE,
+    )
+    # A date/time box that still holds only its printed template, so nothing
+    # was written: "DD-MM-YYYY", "HH:MM". A year alone ("DD-MM-2025") is not
+    # a date either: day and month were never filled in.
+    _BLANK_TEMPLATE = re.compile(
+        r"\s*(?:D{1,2}\s*[-/.]\s*M{1,2}\s*[-/.]\s*(?:Y{2,4}|\d{2,4})"
+        r"|H{1,2}\s*[:.]\s*M{2})\s*",
+        re.IGNORECASE,
+    )
+    # 12-hour clock: "01:37PM", "1.37 p.m.", "12:05am".
+    _TIME_12H = re.compile(
+        r"\s*(?P<h>\d{1,2})\s*[:.]\s*(?P<m>\d{2})(?:\s*:\s*(?P<s>\d{2}))?"
+        r"\s*(?P<ampm>[AaPp])\.?\s*[Mm]\.?\s*"
+    )
 
     # Printed option labels of a yes/no(/unknown) checkbox row.
     _OPTION_LABELS = {"Y", "N", "YES", "NO", "UNKN", "UNK", "UNKNOWN", "POS", "NEG"}
@@ -775,8 +815,11 @@ class BaseAgent(ABC):
           ``"Y [blank] N [blank]"``, ``"Y [blank] N [blank] Unkn [blank]"``
         - only the printed option labels, no marks at all:
           ``"Y N"``, ``"Y N Unkn"``
-        A single label (``"N"``) is a real answer and returns False, as does
-        any row with a ticked or unclear box.
+        - the printed labels followed by ONE empty marker for the whole row:
+          ``"F M I [Blank]"``, ``"Y N [BLANK]"``, ``"<18 >=18h Unkn [Blank]"``,
+          ``"Home/roadside Other facility [Blank]"``
+        A single label (``"N"``, ``"N [blank]"``) is a real answer and
+        returns False, as does any row with a ticked or unclear box.
         """
         if "[" in val_str:
             pairs = []
@@ -784,13 +827,14 @@ class BaseAgent(ABC):
             for match in cls._INLINE_PAIR.finditer(val_str):
                 if match.start() != pos:
                     return False
-                pairs.append(match.group("mark").strip().upper())
+                pairs.append((match.group("option").strip(), match.group("mark").strip().upper()))
                 pos = match.end()
-            return (
-                len(pairs) >= 2
-                and not val_str[pos:].strip()
-                and all(mark in cls._INLINE_UNTICKED for mark in pairs)
-            )
+            if val_str[pos:].strip() or not pairs:
+                return False
+            if not all(mark in cls._INLINE_UNTICKED for _, mark in pairs):
+                return False
+            # One marker after the whole row: only a list of 2+ labels counts.
+            return len(pairs) >= 2 or len(pairs[0][0].split()) >= 2
         tokens = re.split(r"[\s,/]+", val_str.strip().upper())
         return len(tokens) >= 2 and all(t in cls._OPTION_LABELS for t in tokens)
 
@@ -807,7 +851,27 @@ class BaseAgent(ABC):
         ``[unclear]`` (that box might be the ticked one), or a value that
         is not such a row (``[blank]/[blank] mmHg``) - returns None and the
         value is converted exactly as before.
+
+        Two other shapes name the ticked option outright:
+          - ``"[Y]: CHECKED"`` → ``"Y"``; ``"[CS]: checked"`` → ``"CS"``
+          - the row's labels, then ``- <option> ticked``:
+            ``"Pos Neg Unkn [Blank] - Neg ticked"`` → ``"Neg"``. The option
+            must be one of the printed labels, and is returned in the
+            labels' spelling (``"... - NEG TICKED"`` → ``"Neg"``) so enum
+            mappings still apply.
         """
+        stripped = val_str.strip()
+        bracketed = cls._BRACKETED_TICK.fullmatch(stripped)
+        if bracketed:
+            return bracketed.group("option")
+        named = cls._LABELS_THEN_TICK.fullmatch(stripped)
+        if named:
+            label = re.search(
+                r"(?<!\S)" + re.escape(named.group("option").strip()) + r"(?!\S)",
+                named.group("labels"),
+                re.IGNORECASE,
+            )
+            return label.group(0) if label else None
         if "[" not in val_str:
             return None
         pairs = []
@@ -929,6 +993,15 @@ class BaseAgent(ABC):
         val_str = val_str.strip()
         if val_str.upper() in {"UNKNOWN", "UNKN", "UNK", "UKN", ""}:
             return None
+        twelve_hour = self._TIME_12H.fullmatch(val_str)
+        if twelve_hour:
+            hour, minute = int(twelve_hour.group("h")), int(twelve_hour.group("m"))
+            if not 1 <= hour <= 12 or minute > 59:
+                raise ValueError(f"Cannot parse time '{val_str}': not a 12-hour time")
+            hour = hour % 12 + (12 if twelve_hour.group("ampm").upper() == "P" else 0)
+            val_str = f"{hour:02d}:{minute:02d}"
+            if twelve_hour.group("s") and "SS" in time_format.upper():
+                val_str += f":{twelve_hour.group('s')}"
         try:
             py_fmt = (
                 time_format
