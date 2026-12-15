@@ -28,6 +28,7 @@ Temperature-sweep error analysis (--temperature T):
         done
 """
 
+import re
 import sys
 import asyncio
 import logging
@@ -53,6 +54,9 @@ ALLOWED_EXTENSIONS = settings.ALLOWED_EXTENSIONS
 
 # Filenames per MongoDB query in the --skip-existing pre-pass.
 SKIP_CHECK_BATCH = 1000
+
+# Form ID in filenames such as NAR_40000001_page_2.png -> "40000001".
+FORM_ID_RE = re.compile(r"^[A-Za-z]+[_-](\d+)")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -165,29 +169,37 @@ class BulkUploadCLI:
         name = await collection.create_index([("image_filename", 1), ("status", 1)])
         logger.info(f"✅ Index ready: {settings.MONGODB_DB_COLLECTION}.{name}")
 
-    async def _find_processed(self, filenames: List[str]) -> set:
+    async def _db_statuses(self, filenames: List[str]) -> dict:
         """
-        Return the subset of `filenames` that already have a successful result
-        in the active profile's database (production, or audit under --audit).
+        Map each of `filenames` that has a record in the active profile's
+        database (production, or audit under --audit) to its set of statuses.
 
-        Matches on `image_filename`, the field StorageService writes. Records
-        with status "failed" are not counted as done, so a re-run retries them.
-        Queries in batches of SKIP_CHECK_BATCH names and fetches only the
-        filename. Errors propagate: a failed check must not be mistaken for
+        Matches on `image_filename`, the field StorageService writes. Queries
+        in batches of SKIP_CHECK_BATCH names and fetches only filename and
+        status. Errors propagate: a failed check must not be mistaken for
         "not processed" (that would silently re-send files to the LLM).
         """
         assert self.mongo_client is not None, "_init_services must be called first"
         collection = self.mongo_client.get_collection(settings.MONGODB_DB_COLLECTION)
-        found: set = set()
+        statuses: dict = {}
         for start in range(0, len(filenames), SKIP_CHECK_BATCH):
             batch = filenames[start:start + SKIP_CHECK_BATCH]
             cursor = collection.find(
-                {"image_filename": {"$in": batch}, "status": "success"},
-                {"image_filename": 1, "_id": 0},
+                {"image_filename": {"$in": batch}},
+                {"image_filename": 1, "status": 1, "_id": 0},
             )
             async for doc in cursor:
-                found.add(doc["image_filename"])
-        return found
+                statuses.setdefault(doc["image_filename"], set()).add(doc.get("status"))
+        return statuses
+
+    async def _count_db_success(self, form_type: str, page: Optional[int]) -> int:
+        """Successful records in the database for one form type / page."""
+        assert self.mongo_client is not None, "_init_services must be called first"
+        collection = self.mongo_client.get_collection(settings.MONGODB_DB_COLLECTION)
+        query = {"form_type": form_type, "status": "success"}
+        if page is not None:
+            query["page_number"] = page
+        return await collection.count_documents(query)
 
     async def _split_existing(
         self,
@@ -196,22 +208,54 @@ class BulkUploadCLI:
     ) -> tuple[List[Path], List[Path]]:
         """
         Split `files` into (already processed, still to process) before any
-        processing starts, checking one form type / page group at a time.
+        processing starts, one form type / page group at a time
+        (e.g. ITF_page_1, NAR_page_1, NAR_page_2).
+
+        A file counts as processed when a record with its name has status
+        "success"; "failed" records are retried. The name looked up is the one
+        FormProcessor stores: the file's resolved name (differs for symlinks).
+        Files whose resolved name repeats (e.g. copies in subfolders under
+        --recursive) are processed once.
+
+        Per group the log shows files, unique form IDs, matches in the database
+        (success / failed), files to process, and successful database records
+        for that form type and page that match no file here (records saved
+        under other names, or from images no longer in the folder).
         """
-        groups: dict[tuple[str, str], List[Path]] = {}
+        groups: dict[tuple[str, Optional[int]], List[Path]] = {}
         for fp in files:
-            ft = form_type or FormProcessor.extract_form_type_from_filename(fp.name) or "unknown"
-            page = FormProcessor.extract_page_number(fp)
-            groups.setdefault((ft.upper(), f"page {page}" if page else "no page"), []).append(fp)
+            stored = fp.resolve()        # the name FormProcessor saves
+            ft = (form_type or FormProcessor.extract_form_type_from_filename(stored.name)
+                  or "UNKNOWN").upper()
+            groups.setdefault((ft, FormProcessor.extract_page_number(stored)), []).append(fp)
 
         existing: List[Path] = []
         pending: List[Path] = []
-        for (ft, page), group in sorted(groups.items()):
-            done = await self._find_processed([fp.name for fp in group])
-            existing.extend(fp for fp in group if fp.name in done)
-            pending.extend(fp for fp in group if fp.name not in done)
-            logger.info(f"   {ft} {page}: {len(group)} files, "
-                        f"{len(done)} already processed, {len(group) - len(done)} to process")
+        for (ft, page), group in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0)):
+            label = f"{ft}_page_{page}" if page is not None else f"{ft}_no_page"
+            by_name: dict[str, Path] = {}
+            for fp in group:
+                by_name.setdefault(fp.resolve().name, fp)
+            ids = {m.group(1) for m in (FORM_ID_RE.search(n) for n in by_name) if m}
+            statuses = await self._db_statuses(list(by_name))
+            success = {n for n, st in statuses.items() if "success" in st}
+            failed = {n for n, st in statuses.items() if "success" not in st}
+            todo = [fp for n, fp in by_name.items() if n not in success]
+            existing.extend(fp for n, fp in by_name.items() if n in success)
+            pending.extend(todo)
+
+            db_success = await self._count_db_success(ft, page) if ft != "UNKNOWN" else 0
+            logger.info(
+                f"   {label}: {len(group)} files ({len(ids)} unique IDs) | in DB: "
+                f"{len(success)} success, {len(failed)} failed | to process: {len(todo)} | "
+                f"DB success records with no file here: {max(db_success - len(success), 0)}"
+            )
+            if len(by_name) < len(group):
+                logger.warning(f"   {label}: {len(group) - len(by_name)} files share a name "
+                               f"with another file; each name is processed once")
+            if len(ids) < len(by_name):
+                logger.warning(f"   {label}: {len(by_name) - len(ids)} files have no form ID "
+                               f"or repeat an ID under another name")
         return existing, pending
 
     # ==================== CORE PROCESSING ====================
@@ -331,19 +375,13 @@ class BulkUploadCLI:
                 or f"_{ft_upper}_" in filename.upper()
             )
 
-        if file_type is not None:
-            candidates = directory.rglob("*") if recursive else directory.glob("*")
-            files = [
-                f for f in candidates
-                if f.is_file()
-                and f.suffix.lower() in image_extensions
-                and matches_file_type(f.name, file_type)
-            ]
-        else:
-            files = [
-                f for f in directory.glob("*")
-                if f.is_file() and f.suffix.lower() in image_extensions
-            ]
+        candidates = directory.rglob("*") if recursive else directory.glob("*")
+        files = [
+            f for f in candidates
+            if f.is_file()
+            and f.suffix.lower() in image_extensions
+            and (file_type is None or matches_file_type(f.name, file_type))
+        ]
 
         if shuffle:
             random.shuffle(files)
@@ -436,7 +474,7 @@ class BulkUploadCLI:
         elapsed = time.time() - start_time
 
         summary = BulkUploadSummary(
-            total_files=len(files),
+            total_files=len(self.results),
             successful_uploads=sum(1 for r in self.results if r.success and not r.skipped),
             failed_uploads=sum(1 for r in self.results if not r.success),
             skipped_files=sum(1 for r in self.results if r.skipped),
