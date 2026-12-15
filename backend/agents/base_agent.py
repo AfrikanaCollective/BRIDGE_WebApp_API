@@ -256,7 +256,7 @@ class BaseAgent(ABC):
             result = self._parse_json_string(match.strip())
             if result:
                 logger.info("✅ Extracted JSON from markdown code block")
-                return result
+                return self._collapse_checkbox_dicts(result)
 
         lines = content.strip().split("\n")
         for idx, line in enumerate(lines):
@@ -265,33 +265,164 @@ class BaseAgent(ABC):
                 result = self._parse_json_string("\n".join(lines[idx:]))
                 if result:
                     logger.info("✅ Extracted JSON from raw content")
-                    return result
+                    return self._collapse_checkbox_dicts(result)
                 break
 
         return None
 
+    def _loads_json(self, json_str: str) -> Any:
+        """json.loads, but a repeated key does not wipe out a filled-in value.
+
+        Models sometimes reuse a key for two boxes of the form, e.g.
+        ``"Time (24-hour clock)": "16:00"`` near the top and
+        ``"Time (24-hour clock)": "H : M M"`` (an empty template) at the
+        bottom. Plain JSON keeps the last copy; here a later copy that is
+        empty does not replace an earlier one that has a value. When both
+        are filled in, the later one still wins, as before.
+        """
+        def keep_filled(pairs):
+            obj: Dict[str, Any] = {}
+            for key, value in pairs:
+                if key in obj and self._is_blank_value(value) and not self._is_blank_value(obj[key]):
+                    logger.debug(f"⏭️  Duplicate key '{key}': kept {obj[key]!r}, ignored empty {value!r}")
+                    continue
+                obj[key] = value
+            return obj
+        return json.loads(json_str, object_pairs_hook=keep_filled)
+
+    def _is_blank_value(self, value: Any) -> bool:
+        """True for a value that records nothing: None, "", "N/A", an empty
+        template ("H : M M"), "{''}", an empty dict/list, or a checkbox
+        group with no box ticked."""
+        if value is None:
+            return True
+        if isinstance(value, (dict, list)):
+            # Inside a group, false is an unticked box; on its own it is a "No".
+            items = list(value.values()) if isinstance(value, dict) else value
+            return all(v is False or self._is_blank_value(v) for v in items)
+        if not isinstance(value, str):
+            return False
+        val_str = value.strip()
+        return (
+            val_str.upper() in {"", "N/A", "NA", "UNCHECKED", "UNTICKED"}
+            or self._is_unticked(val_str)
+            or self._is_empty_with_units(val_str)
+            or self._is_nothing_ticked(val_str)
+            or bool(self._BLANK_TEMPLATE.fullmatch(val_str))
+            or bool(self._EMPTY_LITERAL.fullmatch(val_str))
+        )
+
     def _parse_json_string(self, json_str: str) -> Optional[Dict[str, Any]]:
         """Parse JSON with three increasingly aggressive fallback strategies."""
         try:
-            return json.loads(json_str)
+            return self._loads_json(json_str)
         except json.JSONDecodeError as e:
             logger.debug(f"⚠️  Direct JSON parse failed: {e}")
 
         try:
             cleaned = re.sub(r",(\s*[}\]])", r"\1", json_str)
-            return json.loads(cleaned)
+            return self._loads_json(cleaned)
         except json.JSONDecodeError:
             pass
 
         try:
             cleaned = re.sub(r'"\\"([^"]+)\\""', r'"\1"', json_str)
             cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
-            return json.loads(cleaned)
+            return self._loads_json(cleaned)
+        except json.JSONDecodeError:
+            pass
+
+        try:
+            repaired = self._repair_python_literals(json_str)
+            if repaired != json_str:
+                result = self._loads_json(re.sub(r",(\s*[}\]])", r"\1", repaired))
+                logger.info("✅ Parsed JSON after repairing Python-style literals")
+                return result
         except json.JSONDecodeError:
             pass
 
         logger.warning("⚠️  JSON parsing failed, attempting manual extraction")
         return self._extract_kvpairs_from_malformed_json(json_str)
+
+    # Python-style values a model sometimes writes as a JSON value:
+    # a set  { '' } / {'a'}  or a list  [ '' , '' ]  of single-quoted strings.
+    _PY_SET_VALUE = re.compile(r"(?<=:)\s*\{\s*((?:'[^'\"]*'\s*,?\s*)*)\}")
+    _PY_LIST_VALUE = re.compile(r"(?<=:)\s*\[\s*((?:'[^'\"]*'\s*,?\s*)+)\]")
+
+    @classmethod
+    def _repair_python_literals(cls, json_str: str) -> str:
+        """Turn Python set/list values into JSON so the document parses.
+
+        ``"Value": { '' }`` → ``"Value": ""``;
+        ``"Weight": [ '' , '' ]`` → ``"Weight": ""``;
+        ``"Weight": [ '2', '5' ]`` → ``"Weight": "25"`` (one digit per box).
+        Only values right after a ``:`` are touched; a quoted string such as
+        ``"{''}"`` is left as it is.
+        """
+        def joined(match: re.Match) -> str:
+            parts = re.findall(r"'([^']*)'", match.group(1))
+            return " " + json.dumps("".join(p.strip() for p in parts))
+        repaired = cls._PY_SET_VALUE.sub(joined, json_str)
+        return cls._PY_LIST_VALUE.sub(joined, repaired)
+
+    def _collapse_checkbox_dicts(self, data: Any) -> Any:
+        """Turn a checkbox group into the option that is ticked.
+
+        ``"Attended ANC?": {"Y": false, "N": true}`` → ``"Attended ANC?": "N"``;
+        ``"Delivery": {"SVD": true, "CS": false}`` → ``"Delivery": "SVD"``.
+        Without this, flattening keeps only the inner keys and every
+        field's ``Y``/``N`` overwrite each other.
+
+        A group is a dict whose values are all true/false (or tick marks,
+        with at least one real boolean) and whose keys are not themselves
+        schema fields (those are separate questions and are left alone).
+          - one option ticked → that option
+          - nothing ticked → the field is dropped (not documented)
+          - several ticked → dropped with a warning (ambiguous)
+        """
+        schema_tokens = set()
+        for key, field_def in self._get_all_schema_fields().items():
+            schema_tokens.add(self._key_token(key))
+            schema_tokens.add(self._key_token(str(field_def.get("field_name") or key)))
+
+        def is_box(value: Any) -> bool:
+            return isinstance(value, bool) or value is None or (
+                isinstance(value, str) and (self._is_tick_mark(value) or self._is_unticked(value))
+            )
+
+        def is_group(value: Any) -> bool:
+            return (
+                isinstance(value, dict) and bool(value)
+                and all(is_box(v) for v in value.values())
+                and any(isinstance(v, bool) for v in value.values())
+                and not any(self._key_token(str(k)) in schema_tokens for k in value)
+            )
+
+        def walk(obj: Any) -> Any:
+            if isinstance(obj, list):
+                return [walk(item) for item in obj]
+            if not isinstance(obj, dict):
+                return obj
+            out: Dict[str, Any] = {}
+            for key, value in obj.items():
+                if not is_group(value):
+                    out[key] = walk(value)
+                    continue
+                ticked = [
+                    option for option, box in value.items()
+                    if box is True or (isinstance(box, str) and self._is_tick_mark(box))
+                ]
+                if len(ticked) == 1:
+                    out[key] = ticked[0]
+                elif ticked:
+                    logger.warning(
+                        f"⚠️  Ambiguous ticks for '{key}': {ticked} all ticked - field left unset"
+                    )
+                else:
+                    logger.debug(f"⏭️  '{key}': no option ticked")
+            return out
+
+        return walk(data)
 
     def _extract_kvpairs_from_malformed_json(
         self, json_str: str
@@ -576,7 +707,8 @@ class BaseAgent(ABC):
                 } or val_str.upper() in {"UNCHECKED", "UNTICKED"} \
                         or self._is_empty_with_units(val_str) \
                         or self._is_nothing_ticked(val_str) \
-                        or self._BLANK_TEMPLATE.fullmatch(val_str):
+                        or self._BLANK_TEMPLATE.fullmatch(val_str) \
+                        or self._EMPTY_LITERAL.fullmatch(val_str):
                     logger.debug(
                         f"⏭️  Skipping N/A value: {raw_key} = {val_str}"
                     )
@@ -809,7 +941,7 @@ class BaseAgent(ABC):
     # a date either: day and month were never filled in.
     _BLANK_TEMPLATE = re.compile(
         r"\s*(?:D{1,2}\s*[-/.]\s*M{1,2}\s*[-/.]\s*(?:Y{2,4}|\d{2,4})"
-        r"|H{1,2}\s*[:.]\s*M{2})\s*",
+        r"|H\s*H?\s*[:.]\s*M\s*M)\s*",
         re.IGNORECASE,
     )
     # An option followed by its meaning in brackets: "N (NO)", "Pos (Positive)".
@@ -829,6 +961,9 @@ class BaseAgent(ABC):
     # Returned by _convert_single_field when the field does not apply to
     # this patient; _convert_field_types leaves the field out.
     _NOT_APPLICABLE = object()
+
+    # Only brackets and quotes, e.g. "{''}", "[]", "''": nothing was written.
+    _EMPTY_LITERAL = re.compile(r"[\s{}\[\]'\",]+")
 
     # 12-hour clock: "01:37PM", "1.37 p.m.", "12:05am".
     _TIME_12H = re.compile(

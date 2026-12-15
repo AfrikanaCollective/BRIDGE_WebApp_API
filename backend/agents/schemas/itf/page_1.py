@@ -32,6 +32,19 @@ ITF_PAGE_1_SCHEMA = {
         "description": "Time form completed"
     },
 
+    # Synonym: the label printed on the form. Same description, so it
+    # collapses into the same output field as "Time".
+    "Time (24-hour clock)": {
+        "field_name": "Time (24-hour clock)",
+        "type": FieldType.TIME,
+        "format": "HH:MM",
+        "required": False,
+        "section": SectionType.MOTHER_DETAILS,
+        "clinical_category": ClinicalCategory.ADMINISTRATIVE,
+        "is_clinical_concept": False,
+        "description": "Time form completed"
+    },
+
     "Age (in years)": {
         "field_name": "Age (in years)",
         "type": FieldType.INTEGER,
