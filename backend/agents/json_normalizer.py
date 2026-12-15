@@ -52,8 +52,19 @@ class JSONNormalizer:
             if isinstance(value, dict):
                 # Recursively flatten nested dicts
                 items.extend(JSONNormalizer.flatten(value, new_key).items())
+            elif isinstance(value, list) and any(isinstance(v, dict) for v in value):
+                # Lists of objects (e.g. a table of rows) are expanded with an
+                # index: Meds_0_name, Meds_1_name, ... Leaving them as-is would
+                # never satisfy is_flat() and normalize_structure would loop
+                # forever, freezing the event loop.
+                for idx, item in enumerate(value):
+                    item_key = f"{new_key}_{idx}"
+                    if isinstance(item, dict):
+                        items.extend(JSONNormalizer.flatten(item, item_key).items())
+                    else:
+                        items.append((item_key, item))
             elif isinstance(value, list):
-                # Skip lists, keep as-is
+                # Lists of scalars are kept as-is
                 items.append((new_key, value))
             else:
                 # Keep scalar values
