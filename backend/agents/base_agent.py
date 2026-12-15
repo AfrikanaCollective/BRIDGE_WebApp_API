@@ -607,9 +607,11 @@ class BaseAgent(ABC):
             if not isinstance(field_def, dict):
                 continue
             try:
-                converted[schema_key] = self._convert_single_field(
-                    schema_key, raw_value, field_def
-                )
+                value = self._convert_single_field(schema_key, raw_value, field_def)
+                if value is self._NOT_APPLICABLE:
+                    logger.debug(f"⏭️  '{schema_key}' = {raw_value!r}: follow-up question not applicable")
+                    continue
+                converted[schema_key] = value
                 logger.debug(
                     f"✅ Converted '{schema_key}': {raw_value!r} → "
                     f"{converted[schema_key]!r} "
@@ -633,6 +635,10 @@ class BaseAgent(ABC):
         if inline_choice is not None:
             logger.debug(f"  ☑️  Resolved inline ticks for '{field_name}': {val_str!r} → {inline_choice!r}")
             raw_value = val_str = inline_choice
+
+        glossed = self._GLOSSED_OPTION.fullmatch(val_str)
+        if glossed and self._gloss_agrees(glossed.group("label"), glossed.group("gloss")):
+            raw_value = val_str = glossed.group("label").strip()
 
         field_type = field_def.get("type")
 
@@ -704,6 +710,14 @@ class BaseAgent(ABC):
             # A listed value may have been expanded by enum_mapping
             # ("F" -> "Female", "Unkn" -> "Unknown"): that is still valid.
             mapped_values = {str(enum_mapping[v]) for v in valid_values if v in enum_mapping}
+            if (
+                valid_values
+                and val_str not in valid_values
+                and val_str not in mapped_values
+                and str(field_def.get("field_name", "")).strip().lower().startswith("if ")
+                and val_str.upper() in self._NO_ANSWERS
+            ):
+                return self._NOT_APPLICABLE
             if valid_values and val_str not in valid_values and val_str not in mapped_values:
                 logger.warning(
                     f"  ⚠️  Value '{val_str}' not in valid enum values "
@@ -798,6 +812,24 @@ class BaseAgent(ABC):
         r"|H{1,2}\s*[:.]\s*M{2})\s*",
         re.IGNORECASE,
     )
+    # An option followed by its meaning in brackets: "N (NO)", "Pos (Positive)".
+    _GLOSSED_OPTION = re.compile(r"\s*(?P<label>[^()\s][^()]*?)\s*\(\s*(?P<gloss>[^()]+?)\s*\)\s*")
+    # A "no" written in an "If yes, ..." / "If CS, ..." follow-up field.
+    _NO_ANSWERS = {"N", "NO", "FALSE", "NONE", "NEG", "NEGATIVE"}
+
+    @staticmethod
+    def _gloss_agrees(label: str, gloss: str) -> bool:
+        """True when the bracketed text only spells out the label:
+        ``N (No)``, ``Unkn (Unknown)``, ``CS (Caesarean Section)``.
+        ``N (Yes)`` or ``3 (severe)`` → False."""
+        label, gloss = label.strip().upper(), gloss.strip().upper()
+        initials = "".join(w[0] for w in re.findall(r"[A-Z0-9]+", gloss))
+        return gloss == label or gloss.startswith(label) or initials == label
+
+    # Returned by _convert_single_field when the field does not apply to
+    # this patient; _convert_field_types leaves the field out.
+    _NOT_APPLICABLE = object()
+
     # 12-hour clock: "01:37PM", "1.37 p.m.", "12:05am".
     _TIME_12H = re.compile(
         r"\s*(?P<h>\d{1,2})\s*[:.]\s*(?P<m>\d{2})(?:\s*:\s*(?P<s>\d{2}))?"
