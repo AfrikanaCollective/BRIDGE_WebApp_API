@@ -51,6 +51,9 @@ from services.form_processor import FormProcessor
 
 ALLOWED_EXTENSIONS = settings.ALLOWED_EXTENSIONS
 
+# Filenames per MongoDB query in the --skip-existing pre-pass.
+SKIP_CHECK_BATCH = 1000
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -150,27 +153,72 @@ class BulkUploadCLI:
 
     # ==================== SKIP-EXISTING CHECK ====================
 
-    async def _is_already_processed(self, file_path: Path) -> bool:
+    async def _ensure_filename_index(self) -> None:
         """
-        Return True if this file already has a successful result in the
-        active profile's database (production, or audit under --audit).
+        Index `image_filename` (with `status`) in the active profile's
+        collection. Without it every lookup by filename (the skip check here
+        and the upsert in StorageService) scans every result document.
+        Idempotent: a no-op when the index already exists.
+        """
+        assert self.mongo_client is not None, "_init_services must be called first"
+        collection = self.mongo_client.get_collection(settings.MONGODB_DB_COLLECTION)
+        name = await collection.create_index([("image_filename", 1), ("status", 1)])
+        logger.info(f"✅ Index ready: {settings.MONGODB_DB_COLLECTION}.{name}")
+
+    async def _find_processed(self, filenames: List[str]) -> set:
+        """
+        Return the subset of `filenames` that already have a successful result
+        in the active profile's database (production, or audit under --audit).
 
         Matches on `image_filename`, the field StorageService writes. Records
         with status "failed" are not counted as done, so a re-run retries them.
+        Queries in batches of SKIP_CHECK_BATCH names and fetches only the
+        filename. Errors propagate: a failed check must not be mistaken for
+        "not processed" (that would silently re-send files to the LLM).
         """
         assert self.mongo_client is not None, "_init_services must be called first"
-        doc = await self.mongo_client.find_one(
-            settings.MONGODB_DB_COLLECTION,
-            {"image_filename": file_path.name, "status": "success"},
-        )
-        return doc is not None
+        collection = self.mongo_client.get_collection(settings.MONGODB_DB_COLLECTION)
+        found: set = set()
+        for start in range(0, len(filenames), SKIP_CHECK_BATCH):
+            batch = filenames[start:start + SKIP_CHECK_BATCH]
+            cursor = collection.find(
+                {"image_filename": {"$in": batch}, "status": "success"},
+                {"image_filename": 1, "_id": 0},
+            )
+            async for doc in cursor:
+                found.add(doc["image_filename"])
+        return found
+
+    async def _split_existing(
+        self,
+        files: List[Path],
+        form_type: Optional[str] = None,
+    ) -> tuple[List[Path], List[Path]]:
+        """
+        Split `files` into (already processed, still to process) before any
+        processing starts, checking one form type / page group at a time.
+        """
+        groups: dict[tuple[str, str], List[Path]] = {}
+        for fp in files:
+            ft = form_type or FormProcessor.extract_form_type_from_filename(fp.name) or "unknown"
+            page = FormProcessor.extract_page_number(fp)
+            groups.setdefault((ft.upper(), f"page {page}" if page else "no page"), []).append(fp)
+
+        existing: List[Path] = []
+        pending: List[Path] = []
+        for (ft, page), group in sorted(groups.items()):
+            done = await self._find_processed([fp.name for fp in group])
+            existing.extend(fp for fp in group if fp.name in done)
+            pending.extend(fp for fp in group if fp.name not in done)
+            logger.info(f"   {ft} {page}: {len(group)} files, "
+                        f"{len(done)} already processed, {len(group) - len(done)} to process")
+        return existing, pending
 
     # ==================== CORE PROCESSING ====================
 
     async def _process_file(
         self,
         file_path: Path,
-        skip_existing: bool = False,
         form_type: Optional[str] = None,
         max_retries: int = 3,
     ) -> UploadResult:
@@ -188,15 +236,6 @@ class BulkUploadCLI:
                 file_path=file_path,
                 success=False,
                 error="Cannot detect form type from filename and no --form-type supplied",
-            )
-
-        if skip_existing and await self._is_already_processed(file_path):
-            logger.info(f"⊘ Skipped: {file_path.name} (already in MongoDB)")
-            return UploadResult(
-                file_path=file_path,
-                success=True,
-                skipped=True,
-                form_type=resolved_form_type,
             )
 
         assert self.form_processor is not None, "_init_services must be called first"
@@ -344,10 +383,26 @@ class BulkUploadCLI:
                 total_processing_time_seconds=0.0,
             )
 
-        logger.info(f"Found {len(files)} image files to process")
+        logger.info(f"Found {len(files)} image files")
 
         import time
         start_time = time.time()
+
+        # Skip-existing pre-pass: settle which files are done before any LLM
+        # call, so the processing queue only holds files that need work.
+        self.results = []
+        to_process = files
+        if skip_existing:
+            logger.info("🔎 Checking for already-processed files (by form type and page)...")
+            await self._ensure_filename_index()
+            existing, to_process = await self._split_existing(files, form_type=form_type)
+            self.results.extend(
+                UploadResult(file_path=fp, success=True, skipped=True, form_type=form_type)
+                for fp in existing
+            )
+            logger.info(f"⊘ Skipping {len(existing)} already-processed files; "
+                        f"{len(to_process)} left to process "
+                        f"(check took {time.time() - start_time:.1f}s)")
 
         semaphore = asyncio.Semaphore(concurrency)
         completed = 0
@@ -357,22 +412,20 @@ class BulkUploadCLI:
             async with semaphore:
                 res = await self._process_file(
                     fp,
-                    skip_existing=skip_existing,
                     form_type=form_type,
                     max_retries=max_retries,
                 )
                 completed += 1
-                _log_file_result(res, completed, len(files))
+                _log_file_result(res, completed, len(to_process))
                 return res
 
         raw = await asyncio.gather(
-            *[bounded_process(f) for f in files],
+            *[bounded_process(f) for f in to_process],
             return_exceptions=True,
         )
 
         # Normalise any unexpected exceptions returned by gather
-        self.results = []
-        for item, orig_path in zip(raw, files):
+        for item, orig_path in zip(raw, to_process):
             if isinstance(item, BaseException):
                 self.results.append(
                     UploadResult(file_path=orig_path, success=False, error=str(item))
@@ -517,7 +570,16 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
     default=None,
 )
 @click.option("--recursive", is_flag=True, help="Process subdirectories recursively", default=False)
-@click.option("--skip-existing", is_flag=True, help="Skip files already in MongoDB", default=False)
+@click.option(
+    "--skip-existing",
+    is_flag=True,
+    default=False,
+    help=(
+        "Skip files that already have a successful result in MongoDB. All files are "
+        "checked up front (one form type/page group at a time, batched, via an "
+        "index on image_filename) before any processing starts."
+    ),
+)
 @click.option(
     "--form-type",
     type=str,
