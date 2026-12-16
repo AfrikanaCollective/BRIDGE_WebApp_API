@@ -27,6 +27,23 @@ Temperature-sweep error analysis (--temperature T):
             python -m backend.cli.bulk_upload --directory /opt/bridge_images \\
                 --temperature $T --skip-existing --concurrency 3
         done
+
+Repeatability (--replicate K, with --temperature):
+    Re-processes the same pages at the same temperature into a separate
+    destination per repeat (<audit_db>_tNNN_rKK / <audit-bucket>-tNNN-rKK).
+    Repeat 1 is the original run (at T=0: the audit run), so repeats start
+    at 2. Use --file-list to process only a sample of pages (see
+    backend/tests/draw_replicate_sample.py), and --require-backend to make
+    every repeat use the Ollama server the original run used. Keep
+    --concurrency the same in every repeat (batching can change the
+    arithmetic). Defaults: T=0 -> top_k 1, seed 42 (the gateway defaults,
+    i.e. exactly the audit run's settings); T>0 -> top_k 40, seed 42+K-1.
+
+        for K in 2 3 4 5; do
+            python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive \\
+                --file-list replicate_sample.txt --temperature 0 --replicate $K \\
+                --require-backend ollama-secondary-2 --concurrency 3 --skip-existing
+        done
 """
 
 import re
@@ -404,8 +421,13 @@ class BulkUploadCLI:
         form_type: Optional[str] = None,
         concurrency: int = 3,
         max_retries: int = 3,
+        file_list: Optional[set] = None,
     ) -> BulkUploadSummary:
-        """Process all images in a directory with bounded concurrency."""
+        """Process all images in a directory with bounded concurrency.
+
+        file_list: if given, only files whose name (or symlink target name)
+        is in it are processed - e.g. the page sample of a repeatability run.
+        """
         logger.info(f"📁 Processing directory: {directory}")
         logger.info(f"   Recursive: {recursive} | Skip existing: {skip_existing} | "
                     f"Skip failed: {skip_failed} | "
@@ -427,6 +449,30 @@ class BulkUploadCLI:
                 skipped_files=0,
                 total_processing_time_seconds=0.0,
             )
+
+        if file_list is not None:
+            files = [
+                f for f in files
+                if f.name in file_list or f.resolve().name in file_list
+            ]
+            found = {f.name for f in files} | {f.resolve().name for f in files}
+            missing = sorted(file_list - found)
+            logger.info(f"📋 File list: {len(file_list)} names, {len(files)} matching files found")
+            if missing:
+                logger.warning(
+                    f"⚠️  {len(missing)} listed file(s) not found in {directory}"
+                    f"{' (try --recursive)' if not recursive else ''}: "
+                    f"{', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''}"
+                )
+            if not files:
+                logger.warning("⚠️  No listed files found - nothing to do")
+                return BulkUploadSummary(
+                    total_files=0,
+                    successful_uploads=0,
+                    failed_uploads=0,
+                    skipped_files=0,
+                    total_processing_time_seconds=0.0,
+                )
 
         logger.info(f"Found {len(files)} image files")
 
@@ -531,17 +577,23 @@ class BulkUploadCLI:
         top_k: int = 40,
         top_p: float = 1.0,
         seed: Optional[int] = 42,
+        replicate: int = 1,
+        file_list: Optional[set] = None,
+        require_backend: Optional[str] = None,
     ) -> None:
         """Initialise services, run processing, and always close services."""
         if temperature is not None:
             # Implies the audit profile; must also happen before _init_services.
             settings.apply_temperature_profile(
-                temperature, top_k=top_k, top_p=top_p, seed=seed
+                temperature, top_k=top_k, top_p=top_p, seed=seed, replicate=replicate
             )
         elif audit:
             # Must happen before _init_services: clients and services read
             # db/bucket names when they are constructed.
             settings.apply_audit_profile()
+        if require_backend:
+            settings.REQUIRED_LLM_BACKEND = require_backend
+            logger.info(f"   Required backend: {require_backend} (other servers' answers are retried)")
         if prompts_dir:
             settings.PROMPTS_DIR = str(Path(prompts_dir).resolve())
             logger.info(f"   PROMPTS_DIR override: {settings.PROMPTS_DIR}")
@@ -563,6 +615,7 @@ class BulkUploadCLI:
                     form_type=form_type,
                     concurrency=concurrency,
                     max_retries=max_retries,
+                    file_list=file_list,
                 )
         finally:
             await self._close_services()
@@ -601,6 +654,24 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
         logger.info(f"✅ {prefix} — ok (ID: {result.processing_id})")
     else:
         logger.error(f"❌ {prefix} — {result.error}")
+
+
+def _read_file_list(path: Path) -> set:
+    """File names from a list: one per line, or a CSV's image_filename column.
+    Directories are stripped, blank lines and '#' comments ignored."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if path.suffix.lower() == ".csv":
+        import csv
+        rows = csv.DictReader(lines)
+        if "image_filename" not in (rows.fieldnames or []):
+            raise click.UsageError(f"{path}: a CSV file list needs an image_filename column")
+        values = [row["image_filename"] for row in rows]
+    else:
+        values = lines
+    return {
+        Path(v.strip()).name for v in values
+        if v.strip() and not v.strip().startswith("#")
+    }
 
 
 # ==================== CLI ====================
@@ -687,9 +758,12 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
 @click.option(
     "--top-k",
     type=click.IntRange(min=1),
-    default=40,
-    show_default=True,
-    help="Sampling top_k for --temperature runs (1 = greedy: temperature would have no effect)",
+    default=None,
+    help=(
+        "Sampling top_k for --temperature runs (1 = greedy: temperature would have "
+        "no effect). Default: 1 at temperature 0 (the gateway default, as in the "
+        "audit run), else 40."
+    ),
 )
 @click.option(
     "--top-p",
@@ -701,9 +775,39 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
 @click.option(
     "--seed",
     type=int,
-    default=42,
-    show_default=True,
-    help="Sampling seed for --temperature runs (fixed -> reproducible draws)",
+    default=None,
+    help=(
+        "Sampling seed for --temperature runs (fixed -> reproducible draws). "
+        "Default: 42, or 42+K-1 for --replicate K at temperature > 0 (a new "
+        "draw per repeat; at temperature 0 the seed has no effect and stays 42)."
+    ),
+)
+@click.option(
+    "--replicate",
+    type=click.IntRange(2, 99),
+    default=None,
+    help=(
+        "Repeatability: write this repeat (2, 3, ...) of the --temperature run to "
+        "its own DB/bucket (<audit_db>_tNNN_rKK). Repeat 1 is the original run."
+    ),
+)
+@click.option(
+    "--file-list",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    default=None,
+    help=(
+        "With --directory: only process files named in this file (one name per "
+        "line; a .csv uses its image_filename column), e.g. a repeatability sample."
+    ),
+)
+@click.option(
+    "--require-backend",
+    type=str,
+    default=None,
+    help=(
+        "Only accept answers served by this gateway backend (metrics.backend_used, "
+        "e.g. ollama-secondary-2); others are discarded and retried."
+    ),
 )
 def bulk_upload(
     directory: Optional[str],
@@ -717,9 +821,12 @@ def bulk_upload(
     prompts_dir: Optional[str],
     audit: bool,
     temperature: Optional[float],
-    top_k: int,
+    top_k: Optional[int],
     top_p: float,
-    seed: int,
+    seed: Optional[int],
+    replicate: Optional[int],
+    file_list: Optional[str],
+    require_backend: Optional[str],
 ) -> None:
     """
     Bulk process form images directly via the LLM gateway.
@@ -739,6 +846,11 @@ def bulk_upload(
 
         # Temperature-sweep run (QWEN_MODEL_COMPARE, own DB/bucket for T=0.5)
         python -m backend.cli.bulk_upload --directory ./bridge_images --temperature 0.5 --skip-existing
+
+        # Repeatability: repeat 2 of the T=0 run, sampled pages only, one server
+        python -m backend.cli.bulk_upload --directory ./bridge_images --recursive \\
+            --file-list replicate_sample.txt --temperature 0 --replicate 2 \\
+            --require-backend ollama-secondary-2 --skip-existing
     """
     if not directory and not file:
         click.echo("❌ Error: Must provide either --directory or --file")
@@ -752,14 +864,33 @@ def bulk_upload(
         click.echo("❌ Error: --skip-failed only applies together with --skip-existing")
         sys.exit(1)
 
-    if temperature is None and (top_k, top_p, seed) != (40, 1.0, 42):
+    if temperature is None and (top_k is not None or top_p != 1.0 or seed is not None):
         click.echo("❌ Error: --top-k/--top-p/--seed only apply together with --temperature")
+        sys.exit(1)
+    if replicate is not None and temperature is None:
+        click.echo("❌ Error: --replicate only applies together with --temperature")
+        sys.exit(1)
+    if file_list and not directory:
+        click.echo("❌ Error: --file-list only applies together with --directory")
         sys.exit(1)
     if temperature is not None:
         try:
             settings.temperature_tag(temperature)
         except ValueError as e:
             click.echo(f"❌ Error: --temperature: {e}")
+            sys.exit(1)
+        # T=0: the gateway defaults (top_k 1, seed 42) = the audit run's settings.
+        # T>0: a new seed per repeat, so repeats are independent draws.
+        if top_k is None:
+            top_k = 1 if temperature == 0 else 40
+        if seed is None:
+            seed = 42 if temperature == 0 else 42 + (replicate or 1) - 1
+
+    names = None
+    if file_list:
+        names = _read_file_list(Path(file_list))
+        if not names:
+            click.echo(f"❌ Error: --file-list {file_list} contains no file names")
             sys.exit(1)
 
     cli = BulkUploadCLI()
@@ -778,9 +909,12 @@ def bulk_upload(
                 prompts_dir=prompts_dir,
                 audit=audit,
                 temperature=temperature,
-                top_k=top_k,
+                top_k=top_k if top_k is not None else 40,
                 top_p=top_p,
-                seed=seed,
+                seed=seed if seed is not None else 42,
+                replicate=replicate or 1,
+                file_list=names,
+                require_backend=require_backend,
             )
         )
     except KeyboardInterrupt:

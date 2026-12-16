@@ -36,6 +36,9 @@ Usage:
     # Temperature-sweep error analysis (after `bulk_upload --temperature T` runs):
     python -m tests.extract_key_structure --temperatures 0 0.25 0.5 0.75 1.0
 
+    # Repeatability (after `bulk_upload --temperature 0 --replicate K` runs):
+    python -m tests.extract_key_structure --temperatures 0 --replicates 1 2 3 4 5
+
 --temperatures reads one database per temperature (T=0 from the existing
 audit run by default, see --t0-source), re-runs the current post-processing
 on every stored raw_json, and writes per temperature llm_dataset_tNNN.json
@@ -345,22 +348,28 @@ def export_temperature_datasets(args) -> None:
         logging.getLogger(name).setLevel(logging.ERROR)
 
     temperatures = sorted(set(args.temperatures))
+    replicates = sorted(set(args.replicates or [1]))
     client = MongoClient(settings.get_mongodb_uri())
 
     combined: Dict[str, Any] = {"temperatures": {}, "pages": {}, "fields": {}}
 
-    for temperature in temperatures:
-        tkey = _temperature_key(temperature)
-        tag = settings.temperature_tag(temperature)
-        if temperature == 0.0 and args.t0_source == "audit":
+    # One run per (temperature, repeat). Repeat 1 is the original run; repeat
+    # K >= 2 (bulk_upload --replicate K) is keyed/tagged "<T>_rKK".
+    for temperature, replicate in [(t, k) for t in temperatures for k in replicates]:
+        rtag = settings.replicate_tag(replicate)
+        tkey = _temperature_key(temperature) + (f"_{rtag}" if rtag else "")
+        tag = settings.temperature_tag(temperature) + (f"_{rtag}" if rtag else "")
+        if temperature == 0.0 and replicate == 1 and args.t0_source == "audit":
             db_name = settings._audit_names()[0]
         else:
-            db_name = settings.temperature_profile_names(temperature)[0]
+            db_name = settings.temperature_profile_names(temperature, replicate)[0]
         coll = client[db_name][args.collection or settings.MONGODB_DB_COLLECTION]
         docs = list(coll.find({}, DOCUMENT_PROJECTION))
         print(f"[T={tkey}] {db_name}: {len(docs)} document(s)")
         if not docs:
-            print(f"   ⚠️  no documents - skipped (has bulk_upload --temperature {tkey} run?)")
+            hint = f" --replicate {replicate}" if replicate != 1 else ""
+            print(f"   ⚠️  no documents - skipped (has bulk_upload --temperature "
+                  f"{_temperature_key(temperature)}{hint} run?)")
             continue
 
         cleaned_ds: Dict[str, Any] = {}
@@ -406,6 +415,7 @@ def export_temperature_datasets(args) -> None:
                 "form_type": doc.get("form_type"),
                 "page_number": analysis["page_number"],
                 "temperature": temperature,
+                "replicate": replicate,
                 "sampling": sampling,
                 "status": analysis["status"],
                 "model": doc.get("model"),
@@ -451,6 +461,8 @@ def export_temperature_datasets(args) -> None:
         combined["temperatures"][tkey] = {
             "db": db_name,
             "tag": tag,
+            "temperature": temperature,
+            "replicate": replicate,
             "documents": len(docs),
             "analysed": len(metrics_ds),
             "success_pages": len(cleaned_ds),
@@ -751,8 +763,25 @@ def main():
     )
     parser.add_argument(
         "--temperature-output",
-        default="llm_dataset_temperatures.json",
-        help="With --temperatures: combined {image: {field: {temperature: {raw, cleaned}}}} output",
+        default=None,
+        help=(
+            "With --temperatures: combined {image: {field: {temperature: {raw, cleaned}}}} "
+            "output (default llm_dataset_temperatures.json, or "
+            "llm_dataset_temperatures_replicates.json with --replicates)"
+        ),
+    )
+    parser.add_argument(
+        "--replicates",
+        type=int,
+        nargs="+",
+        default=None,
+        metavar="K",
+        help=(
+            "With --temperatures: also export these repeats of each temperature "
+            "(bulk_upload --replicate K; 1 = the original run), e.g. "
+            "--temperatures 0 --replicates 1 2 3 4 5. Repeat K>=2 reads "
+            "<audit_db>_tNNN_rKK and writes llm_dataset_tNNN_rKK.json etc."
+        ),
     )
     parser.add_argument(
         "--temperature",
@@ -773,9 +802,22 @@ def main():
     if args.temperatures is not None and args.temperature is not None:
         parser.error("use either --temperatures (sweep analysis) or --temperature (audit export)")
 
+    if args.replicates is not None and args.temperatures is None:
+        parser.error("--replicates only applies together with --temperatures")
+    if args.temperature_output is None:
+        args.temperature_output = (
+            "llm_dataset_temperatures_replicates.json" if args.replicates
+            else "llm_dataset_temperatures.json"
+        )
+
     if args.temperatures is not None:
         for t in args.temperatures:
             settings.temperature_tag(t)  # validates range / precision
+        for k in args.replicates or []:
+            try:
+                settings.replicate_tag(k)
+            except ValueError as e:
+                parser.error(f"--replicates: {e}")
         export_temperature_datasets(args)
         return
 

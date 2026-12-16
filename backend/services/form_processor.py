@@ -481,6 +481,27 @@ class FormProcessor:
                     "retry_after": None,
                 }
 
+        # Repeatability runs only (--require-backend): every repeat must be
+        # served by the same Ollama server. The gateway picks the server, so
+        # a response from another one is discarded and retried, exactly like
+        # a served-model mismatch.
+        if settings.REQUIRED_LLM_BACKEND:
+            served_backend = (result.get("metrics") or {}).get("backend_used")
+            if served_backend != settings.REQUIRED_LLM_BACKEND:
+                logger.error(
+                    f"❌ Served backend mismatch: required {settings.REQUIRED_LLM_BACKEND}, "
+                    f"served {served_backend} - result discarded"
+                )
+                return {
+                    "error": "Served backend mismatch",
+                    "details": (
+                        f"required {settings.REQUIRED_LLM_BACKEND}, served {served_backend}"
+                    ),
+                    "status": None,
+                    "retryable": True,
+                    "retry_after": None,
+                }
+
         # Temperature profile only: the gateway echoes the sampling options it
         # applied in metrics.sampling. A gateway without sampling support
         # silently ignores the extra form fields and decodes greedily, which

@@ -120,6 +120,11 @@ class Settings(BaseSettings):
     # None -> no fields sent -> gateway defaults (temperature=0, top_k=1,
     # top_p=1, seed=42), i.e. production behaviour.
     LLM_SAMPLING_OPTIONS: Optional[Dict[str, Any]] = Field(default=None)
+    # Set by the CLI `--require-backend` (repeatability runs). When set,
+    # FormProcessor rejects any response whose metrics.backend_used differs,
+    # so every repeat is served by the same Ollama server: different servers
+    # (GPUs) can decode the same greedy request differently.
+    REQUIRED_LLM_BACKEND: Optional[str] = Field(default=None)
 
     # ==================== File Upload ====================
     MAX_FILE_SIZE: int = Field(default=15 * 1024 * 1024)  # 15MB
@@ -666,9 +671,26 @@ class Settings(BaseSettings):
             )
         return f"t{hundredths:03d}"
 
-    def temperature_profile_names(self, temperature: float) -> tuple:
+    @staticmethod
+    def replicate_tag(replicate: int) -> str:
+        """Name-safe tag for a repeat run: 2 -> 'r02'. Repeat 1 is the
+        original run and has no tag.
+
+        Raises:
+            ValueError: outside 1..99.
+        """
+        if not 1 <= int(replicate) <= 99:
+            raise ValueError(f"replicate must be within 1..99, got {replicate}")
+        return "" if int(replicate) == 1 else f"r{int(replicate):02d}"
+
+    def temperature_profile_names(self, temperature: float, replicate: int = 1) -> tuple:
         """(MongoDB db, MinIO bucket) for a temperature-sweep run, without
         mutating settings. e.g. 0.25 -> ('<audit_db>_t025', '<audit-bucket>-t025').
+
+        replicate >= 2 names a repeat of that run (repeatability analysis):
+        0.25, replicate 3 -> ('<audit_db>_t025_r03', '<audit-bucket>-t025-r03').
+        Repeat 1 is the original run. (At T=0 the original is usually the
+        audit run itself; see extract_key_structure --t0-source.)
 
         Raises:
             RuntimeError: if a profile was already applied (names would be
@@ -679,7 +701,10 @@ class Settings(BaseSettings):
                 "temperature_profile_names() must be called before any profile is applied"
             )
         tag = self.temperature_tag(temperature)
+        rtag = self.replicate_tag(replicate)
         audit_db, audit_bucket = self._audit_names()
+        if rtag:
+            return f"{audit_db}_{tag}_{rtag}", f"{audit_bucket}-{tag}-{rtag}"
         return f"{audit_db}_{tag}", f"{audit_bucket}-{tag}"
 
     def apply_temperature_profile(
@@ -688,6 +713,7 @@ class Settings(BaseSettings):
         top_k: int = 40,
         top_p: float = 1.0,
         seed: Optional[int] = 42,
+        replicate: int = 1,
     ) -> None:
         """
         Switch this settings instance to a temperature-sweep profile, in place.
@@ -701,6 +727,9 @@ class Settings(BaseSettings):
         default top_k=1 is greedy decoding: temperature would have no effect.
         At temperature 0 decoding is greedy regardless of top_k/top_p, so a
         T=0 run is equivalent to the existing audit run.
+
+        replicate >= 2 writes a repeat of the run to its own destination
+        (<audit_db>_tNNN_rKK), for the repeatability analysis.
         """
         if self.AUDIT_PROFILE_ACTIVE:
             raise RuntimeError("apply_temperature_profile() called after a profile was applied")
@@ -709,7 +738,7 @@ class Settings(BaseSettings):
         if not 0.0 < top_p <= 1.0:
             raise ValueError(f"top_p must be within (0, 1], got {top_p}")
 
-        temp_db, temp_bucket = self.temperature_profile_names(temperature)
+        temp_db, temp_bucket = self.temperature_profile_names(temperature, replicate)
         prod_db, prod_bucket = self.MONGODB_DB_NAME, self.MINIO_BUCKET_NAME
         audit_db, audit_bucket = self._audit_names()
         if temp_db in (prod_db, audit_db) or temp_bucket in (prod_bucket, audit_bucket):
@@ -717,6 +746,10 @@ class Settings(BaseSettings):
                 f"Temperature destination {temp_db}/{temp_bucket} collides with "
                 f"the production or audit destination"
             )
+        if replicate != 1:
+            first_db, first_bucket = self.temperature_profile_names(temperature)
+            if temp_db == first_db or temp_bucket == first_bucket:
+                raise ValueError(f"Repeat {replicate} would overwrite the original run")
 
         self.apply_audit_profile()
         self.MONGODB_DB_NAME = temp_db
@@ -728,6 +761,8 @@ class Settings(BaseSettings):
             "seed": seed,
         }
         logger.info("🌡️  Temperature profile ACTIVE")
+        if replicate != 1:
+            logger.info(f"   Repeat:   {replicate} (repeatability run)")
         logger.info(f"   Sampling: {self.LLM_SAMPLING_OPTIONS}")
         logger.info(f"   MongoDB:  {audit_db} -> {temp_db}")
         logger.info(f"   MinIO:    {audit_bucket} -> {temp_bucket}")
