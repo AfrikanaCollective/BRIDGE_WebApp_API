@@ -28,6 +28,11 @@ Usage:
     python extract_key_structure.py --reprocess           # production, post-processing re-run
     python extract_key_structure.py --audit --reprocess   # audit, post-processing re-run
 
+    # Audit export for temperature-sweep runs (T>0), same format as --audit:
+    python extract_key_structure.py --temperature 0.5          # -> *_audit_t050.json
+    python extract_key_structure.py --temperature 0.25 0.5 1   # several
+    python extract_key_structure.py --temperature all          # T=0 + every <audit_db>_tNNN
+
     # Temperature-sweep error analysis (after `bulk_upload --temperature T` runs):
     python extract_key_structure.py --temperatures 0 0.25 0.5 0.75 1.0
 
@@ -472,6 +477,200 @@ def load_documents(coll, reprocess: bool = False):
     return docs
 
 
+def export_collection(docs, output, documents_output, metrics_output, reprocess):
+    """Write the key structure, the flattened per-page dataset and the
+    per-page metrics for one database's documents (the --audit format)."""
+    successful = [d for d in docs if d.get("status") == "success"]
+
+    groups = defaultdict(lambda: None)  # group_name -> merged structure
+
+    doc_count = 0
+    skipped = 0
+
+    for doc in successful:
+        doc_count += 1
+
+        form_type = doc.get("form_type")
+        page_number = doc.get("page_number")
+        cleaned_json = doc.get("cleaned_json")
+
+        if form_type is None or page_number is None or not isinstance(cleaned_json, dict):
+            skipped += 1
+            continue
+
+        group_name = f"{form_type}_{page_number}"
+        groups[group_name] = merge_keys(groups[group_name], cleaned_json)
+
+    result = {
+        group_name: structure_to_output(structure)
+        for group_name, structure in groups.items()
+    }
+
+    output_path = SCRIPT_DIR / output
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, ensure_ascii=False)
+
+    print(f"Processed {doc_count} matching document(s) ({skipped} skipped due to missing fields).")
+    print(f"Found {len(groups)} group(s): {', '.join(sorted(groups.keys()))}")
+    print(f"Result written to: {output}")
+
+    # ==================== Per-document flattened export ====================
+
+    documents_by_filename: Dict[str, Any] = {}
+    doc_total = 0
+    doc_skipped = 0
+
+    for doc in successful:
+        doc_total += 1
+
+        image_filename = doc.get("image_filename")
+        cleaned_json = doc.get("cleaned_json")
+
+        if not image_filename or not isinstance(cleaned_json, dict):
+            doc_skipped += 1
+            continue
+
+        documents_by_filename[image_filename] = flatten_cleaned_json(cleaned_json)
+
+    documents_output_path = SCRIPT_DIR / documents_output
+
+    with open(documents_output_path, "w", encoding="utf-8") as f:
+        json.dump(documents_by_filename, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"Processed {doc_total} document(s) for per-file export "
+        f"({doc_skipped} skipped due to missing image_filename/cleaned_json)."
+    )
+    print(f"Wrote {len(documents_by_filename)} document(s) to: {documents_output}")
+
+    # ==================== Per-page timing/token metrics export ====================
+    # All statuses are included: a page whose extraction failed (coverage 0)
+    # still spent LLM time and tokens, which matters when comparing models.
+
+    metrics_by_filename: Dict[str, Any] = {}
+    metrics_total = 0
+    metrics_skipped = 0
+
+    for doc in docs:
+        metrics_total += 1
+
+        image_filename = doc.get("image_filename")
+        if not image_filename:
+            metrics_skipped += 1
+            continue
+
+        llm_metrics = doc.get("metrics") or {}
+        prompt_tokens = llm_metrics.get("prompt_eval_count")
+        completion_tokens = llm_metrics.get("eval_count")
+        total_tokens = (
+            prompt_tokens + completion_tokens
+            if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
+            else None
+        )
+
+        metrics_by_filename[image_filename] = {
+            "form_type": doc.get("form_type"),
+            "page_number": doc.get("page_number"),
+            "status": doc.get("status"),
+            "model": doc.get("model"),
+            "backend_used": llm_metrics.get("backend_used"),
+            "processing_time_llm_seconds": doc.get("processing_time_llm_seconds"),
+            "processing_time_agent_seconds": doc.get("processing_time_agent_seconds"),
+            "gateway_latency_ms": llm_metrics.get("latency_ms"),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "done_reason": llm_metrics.get("done_reason"),
+            "coverage": doc.get("coverage"),
+            "completeness": doc.get("completeness"),
+            "reprocessed": bool(reprocess),
+        }
+
+    metrics_output_path = SCRIPT_DIR / metrics_output
+
+    with open(metrics_output_path, "w", encoding="utf-8") as f:
+        json.dump(metrics_by_filename, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"Processed {metrics_total} document(s) for metrics export "
+        f"({metrics_skipped} skipped due to missing image_filename)."
+    )
+    print(f"Wrote {len(metrics_by_filename)} document(s) to: {metrics_output}")
+
+
+
+def _audit_temperature_dbs(client) -> Dict[float, str]:
+    """{temperature: db} for every temperature-sweep audit database on the
+    server (<audit_db>_tNNN, written by `bulk_upload --temperature`)."""
+    import re
+    audit_db = settings._audit_names()[0]
+    pattern = re.compile(re.escape(audit_db) + r"_t(\d{3})")
+    found = {}
+    for name in client.list_database_names():
+        match = pattern.fullmatch(name)
+        if match:
+            found[int(match.group(1)) / 100] = name
+    return found
+
+
+def export_audit_temperatures(args) -> None:
+    """--temperature: the --audit export, once per sampling temperature.
+
+    T=0 reads the existing audit database and writes the usual *_audit.json
+    files; T>0 reads <audit_db>_tNNN and writes *_audit_tNNN.json, in exactly
+    the same format. 'all' covers T=0 plus every <audit_db>_tNNN database
+    found on the server. Combine with --reprocess for *_reprocessed files.
+    """
+    collection = args.collection or settings.MONGODB_DB_COLLECTION
+    client = MongoClient(settings.get_mongodb_uri())
+    audit_db = settings._audit_names()[0]  # before any profile is applied
+
+    if args.temperature == ["all"]:
+        targets = {0.0: audit_db, **_audit_temperature_dbs(client)}
+    else:
+        targets = {}
+        for value in args.temperature:
+            try:
+                t = float(value)
+            except ValueError:
+                raise SystemExit(f"--temperature: expected numbers or 'all', got {value!r}")
+            settings.temperature_tag(t)  # validates range / precision
+            targets[t] = audit_db if t == 0.0 else settings.temperature_profile_names(t)[0]
+    if len(targets) > 1 and (args.output or args.documents_output or args.metrics_output):
+        raise SystemExit("--output/--documents-output/--metrics-output need a single --temperature")
+
+    existing = set(client.list_database_names())
+    for t in sorted(targets):
+        db_name = targets[t]
+        tag = "" if t == 0.0 else f"_{settings.temperature_tag(t)}"
+        suffix = f"_audit{tag}" + ("_reprocessed" if args.reprocess else "")
+        print(f"\n[T={t:g}] Reading {db_name}.{collection}")
+        if db_name not in existing:
+            print(f"   ⚠️  database {db_name} does not exist - skipped "
+                  f"(has `bulk_upload --temperature {t:g}` run?)")
+            continue
+
+        docs = load_documents(client[db_name][collection], reprocess=args.reprocess)
+        # Records without echoed sampling were decoded with the gateway defaults (T=0).
+        mismatched = sum(
+            1 for d in docs
+            if ((d.get("metrics") or {}).get("sampling") or GATEWAY_DEFAULT_SAMPLING).get("temperature") != t
+        )
+        if mismatched:
+            print(f"   ⚠️  {mismatched} document(s) record a sampling temperature other than {t:g}")
+
+        export_collection(
+            docs,
+            args.output or f"mongodb_key_structure{suffix}.json",
+            args.documents_output or f"llm_dataset{suffix}.json",
+            args.metrics_output or f"llm_metrics{suffix}.json",
+            args.reprocess,
+        )
+    client.close()
+
+
+
 def main():
 
     parser = argparse.ArgumentParser(
@@ -555,12 +754,33 @@ def main():
         default="llm_dataset_temperatures.json",
         help="With --temperatures: combined {image: {field: {temperature: {raw, cleaned}}}} output",
     )
+    parser.add_argument(
+        "--temperature",
+        nargs="+",
+        default=None,
+        metavar="T",
+        help=(
+            "The --audit export (same files and format) for temperature-sweep "
+            "audit runs: one or more temperatures (e.g. 0.25 0.5 1.0) or 'all'. "
+            "T=0 reads the audit DB and writes *_audit.json; T>0 reads "
+            "<audit_db>_tNNN and writes *_audit_tNNN.json. 'all' = T=0 plus "
+            "every <audit_db>_tNNN database on the server. Implies --audit; "
+            "--db is ignored. Combine with --reprocess as usual."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.temperatures is not None and args.temperature is not None:
+        parser.error("use either --temperatures (sweep analysis) or --temperature (audit export)")
 
     if args.temperatures is not None:
         for t in args.temperatures:
             settings.temperature_tag(t)  # validates range / precision
         export_temperature_datasets(args)
+        return
+
+    if args.temperature is not None:
+        export_audit_temperatures(args)
         return
 
     # Defaults are resolved after parsing so --audit can switch the DB name
@@ -579,123 +799,7 @@ def main():
     coll = client[args.db][args.collection]
 
     docs = load_documents(coll, reprocess=args.reprocess)
-    successful = [d for d in docs if d.get("status") == "success"]
-
-    groups = defaultdict(lambda: None)  # group_name -> merged structure
-
-    doc_count = 0
-    skipped = 0
-
-    for doc in successful:
-        doc_count += 1
-
-        form_type = doc.get("form_type")
-        page_number = doc.get("page_number")
-        cleaned_json = doc.get("cleaned_json")
-
-        if form_type is None or page_number is None or not isinstance(cleaned_json, dict):
-            skipped += 1
-            continue
-
-        group_name = f"{form_type}_{page_number}"
-        groups[group_name] = merge_keys(groups[group_name], cleaned_json)
-
-    result = {
-        group_name: structure_to_output(structure)
-        for group_name, structure in groups.items()
-    }
-
-    output_path = SCRIPT_DIR / args.output
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
-
-    print(f"Processed {doc_count} matching document(s) ({skipped} skipped due to missing fields).")
-    print(f"Found {len(groups)} group(s): {', '.join(sorted(groups.keys()))}")
-    print(f"Result written to: {args.output}")
-
-    # ==================== Per-document flattened export ====================
-
-    documents_by_filename: Dict[str, Any] = {}
-    doc_total = 0
-    doc_skipped = 0
-
-    for doc in successful:
-        doc_total += 1
-
-        image_filename = doc.get("image_filename")
-        cleaned_json = doc.get("cleaned_json")
-
-        if not image_filename or not isinstance(cleaned_json, dict):
-            doc_skipped += 1
-            continue
-
-        documents_by_filename[image_filename] = flatten_cleaned_json(cleaned_json)
-
-    documents_output_path = SCRIPT_DIR / args.documents_output
-
-    with open(documents_output_path, "w", encoding="utf-8") as f:
-        json.dump(documents_by_filename, f, indent=2, ensure_ascii=False)
-
-    print(
-        f"Processed {doc_total} document(s) for per-file export "
-        f"({doc_skipped} skipped due to missing image_filename/cleaned_json)."
-    )
-    print(f"Wrote {len(documents_by_filename)} document(s) to: {args.documents_output}")
-
-    # ==================== Per-page timing/token metrics export ====================
-    # All statuses are included: a page whose extraction failed (coverage 0)
-    # still spent LLM time and tokens, which matters when comparing models.
-
-    metrics_by_filename: Dict[str, Any] = {}
-    metrics_total = 0
-    metrics_skipped = 0
-
-    for doc in docs:
-        metrics_total += 1
-
-        image_filename = doc.get("image_filename")
-        if not image_filename:
-            metrics_skipped += 1
-            continue
-
-        llm_metrics = doc.get("metrics") or {}
-        prompt_tokens = llm_metrics.get("prompt_eval_count")
-        completion_tokens = llm_metrics.get("eval_count")
-        total_tokens = (
-            prompt_tokens + completion_tokens
-            if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
-            else None
-        )
-
-        metrics_by_filename[image_filename] = {
-            "form_type": doc.get("form_type"),
-            "page_number": doc.get("page_number"),
-            "status": doc.get("status"),
-            "model": doc.get("model"),
-            "backend_used": llm_metrics.get("backend_used"),
-            "processing_time_llm_seconds": doc.get("processing_time_llm_seconds"),
-            "processing_time_agent_seconds": doc.get("processing_time_agent_seconds"),
-            "gateway_latency_ms": llm_metrics.get("latency_ms"),
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "done_reason": llm_metrics.get("done_reason"),
-            "coverage": doc.get("coverage"),
-            "completeness": doc.get("completeness"),
-            "reprocessed": bool(args.reprocess),
-        }
-
-    metrics_output_path = SCRIPT_DIR / args.metrics_output
-
-    with open(metrics_output_path, "w", encoding="utf-8") as f:
-        json.dump(metrics_by_filename, f, indent=2, ensure_ascii=False)
-
-    print(
-        f"Processed {metrics_total} document(s) for metrics export "
-        f"({metrics_skipped} skipped due to missing image_filename)."
-    )
-    print(f"Wrote {len(metrics_by_filename)} document(s) to: {args.metrics_output}")
+    export_collection(docs, args.output, args.documents_output, args.metrics_output, args.reprocess)
 
     client.close()
 
