@@ -34,7 +34,7 @@ Usage:
     python extract_key_structure.py --temperature all          # T=0 + every <audit_db>_tNNN
 
     # Temperature-sweep error analysis (after `bulk_upload --temperature T` runs):
-    python extract_key_structure.py --temperatures 0 0.25 0.5 0.75 1.0
+    python -m tests.extract_key_structure --temperatures 0 0.25 0.5 0.75 1.0
 
 --temperatures reads one database per temperature (T=0 from the existing
 audit run by default, see --t0-source), re-runs the current post-processing
