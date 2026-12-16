@@ -3,9 +3,10 @@
 *.pyc
 *.pkl
 
+error_analysis.html
 validation_dataset_prep.html
 
-Figure 1.png
+Figure*.png
 
 Images.json
 eval_dataset.csv
@@ -17,6 +18,7 @@ llm_dataset*.json
 mongodb_key*.json
 
 gold_standard_dataset.csv
+error_analysis_dataset.csv
 
 benchmarking_google_auth.json
 
