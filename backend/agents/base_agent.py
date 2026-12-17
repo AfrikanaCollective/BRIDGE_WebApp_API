@@ -479,7 +479,10 @@ class BaseAgent(ABC):
     # mean "ticked"; a bare "X" field value is never rewritten.
     _TICK_MARKS = {"✓", "✔", "☑", "✅", "√", "✗", "✘", "☒", "X", "x"}
     # Word forms of a tick ("Delivery SVD": "Checked"), compared case-insensitively.
-    _TICK_WORDS = {"CHECKED", "TICKED", "MARKED", "SELECTED", "[CHECKED]", "[TICKED]"}
+    _TICK_WORDS = {
+        "CHECKED", "TICKED", "MARKED", "SELECTED", "[CHECKED]", "[TICKED]",
+        "TICK", "[TICK]", "TICK MARK", "TICKMARK", "CHECK MARK", "CHECKMARK",
+    }
     # Values meaning "this option was not ticked".
     _UNTICKED_VALUES = {"", "N/A", "NA", "n/a", "na", "☐"}
     # Word forms of an empty box, compared case-insensitively.
@@ -917,7 +920,7 @@ class BaseAgent(ABC):
 
     # Markers a model writes after each printed option of a checkbox row,
     # e.g. "Y [blank] N [ticked] Unkn [blank]".
-    _INLINE_TICKED = {"TICKED", "CHECKED", "X", "✓", "✔", "MARKED", "SELECTED"}
+    _INLINE_TICKED = {"TICKED", "CHECKED", "X", "✓", "✔", "MARKED", "SELECTED", "TICK"}
     _INLINE_UNTICKED = {"BLANK", "UNTICKED", "UNCHECKED", "EMPTY", "NOT TICKED", "NOT CHECKED"}
     _INLINE_PAIR = re.compile(r"\s*(?P<option>[^\[\],]+?)\s*\[(?P<mark>[^\[\]]+)\]\s*,?")
     # The ticked option in brackets, then a tick word: "[Y]: CHECKED",
@@ -1072,6 +1075,10 @@ class BaseAgent(ABC):
             return "Unknown"
         if val_str == "":
             return None
+        # A single checkbox reported by its mark ("TICK", "Checked", "✓"):
+        # the box is ticked. (Empty boxes are dropped before conversion.)
+        if self._is_tick_mark(val_str):
+            return True
         raise ValueError(f"Cannot convert '{val_str}' to boolean")
 
     def _parse_date(
