@@ -354,9 +354,12 @@ def export_temperature_datasets(args) -> None:
     combined: Dict[str, Any] = {"temperatures": {}, "pages": {}, "fields": {}}
 
     # One run per (temperature, repeat). Repeat 1 is the original run; repeat
-    # K >= 2 (bulk_upload --replicate K) is keyed/tagged "<T>_rKK".
+    # K >= 2 is bulk_upload --replicate K. With --replicates EVERY run is
+    # keyed/tagged "<T>_rKK", repeat 1 included ("t000_r01"): repeat 1 is
+    # re-processed with the current agent code, and must not overwrite the
+    # temperature-sweep files (llm_dataset_t000.json) an analysis was run on.
     for temperature, replicate in [(t, k) for t in temperatures for k in replicates]:
-        rtag = settings.replicate_tag(replicate)
+        rtag = f"r{replicate:02d}" if args.replicates else ""
         tkey = _temperature_key(temperature) + (f"_{rtag}" if rtag else "")
         tag = settings.temperature_tag(temperature) + (f"_{rtag}" if rtag else "")
         if temperature == 0.0 and replicate == 1 and args.t0_source == "audit":
@@ -780,7 +783,9 @@ def main():
             "With --temperatures: also export these repeats of each temperature "
             "(bulk_upload --replicate K; 1 = the original run), e.g. "
             "--temperatures 0 --replicates 1 2 3 4 5. Repeat K>=2 reads "
-            "<audit_db>_tNNN_rKK and writes llm_dataset_tNNN_rKK.json etc."
+            "<audit_db>_tNNN_rKK. Every run, repeat 1 included, writes "
+            "llm_dataset_tNNN_rKK.json etc., so the temperature-sweep files "
+            "(llm_dataset_tNNN.json) are never overwritten."
         ),
     )
     parser.add_argument(

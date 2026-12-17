@@ -42,7 +42,7 @@ Repeatability (--replicate K, with --temperature):
         for K in 2 3 4 5; do
             python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive \\
                 --file-list replicate_sample.txt --temperature 0 --replicate $K \\
-                --require-backend ollama-secondary-2 --concurrency 3 --skip-existing
+                --require-backend ollama-secondary --concurrency 3 --skip-existing
         done
 """
 
@@ -806,7 +806,7 @@ def _read_file_list(path: Path) -> set:
     default=None,
     help=(
         "Only accept answers served by this gateway backend (metrics.backend_used, "
-        "e.g. ollama-secondary-2); others are discarded and retried."
+        "e.g. ollama-secondary); others are discarded and retried."
     ),
 )
 def bulk_upload(
@@ -850,7 +850,7 @@ def bulk_upload(
         # Repeatability: repeat 2 of the T=0 run, sampled pages only, one server
         python -m backend.cli.bulk_upload --directory ./bridge_images --recursive \\
             --file-list replicate_sample.txt --temperature 0 --replicate 2 \\
-            --require-backend ollama-secondary-2 --skip-existing
+            --require-backend ollama-secondary --skip-existing
     """
     if not directory and not file:
         click.echo("❌ Error: Must provide either --directory or --file")
