@@ -21,8 +21,14 @@ Buckets compared by default: every <audit-bucket>-tNNN bucket on the server
 Writes, per bucket with missing objects, missing_<bucket>.txt: one image
 file name per line, usable as `bulk_upload --file-list`.
 
+With --file-list (e.g. the page sample of the repeat runs), each bucket is
+compared with that list instead: both objects of every listed page are
+expected, so pages missing from every bucket are found too.
+
 Usage (where bulk_upload runs, same backend/.env):
     python -m tests.find_missing_minio_objects
+    python -m tests.find_missing_minio_objects --file-list tests/replicate_sample.txt \
+        --buckets bridge-ui-forms-audit-t000-r02 bridge-ui-forms-audit-t000-r03
     python -m tests.find_missing_minio_objects --buckets bridge-ui-forms-audit-t025 bridge-ui-forms-audit-t050
 """
 
@@ -84,6 +90,9 @@ def main() -> None:
     parser.add_argument("--include-replicates", action="store_true",
                         help="Also compare the repeat buckets (<audit-bucket>-tNNN-rKK). "
                              "Repeats cover only a page sample, so compare them with each other via --buckets")
+    parser.add_argument("--file-list", default=None,
+                        help="Expected pages, one image name per line (e.g. tests/replicate_sample.txt): "
+                             "compare each bucket with these instead of with the other buckets")
     parser.add_argument("--out-dir", default=str(SCRIPT_DIR),
                         help="Where to write missing_<bucket>.txt (default: this folder)")
     args = parser.parse_args()
@@ -98,8 +107,8 @@ def main() -> None:
     buckets = args.buckets or run_buckets(client, args.include_replicates)
     if args.include_audit:
         buckets = [settings._audit_names()[1]] + [b for b in buckets if b != settings._audit_names()[1]]
-    if len(buckets) < 2:
-        raise SystemExit(f"Need at least two buckets to compare, found: {buckets}")
+    if not buckets or (len(buckets) < 2 and not args.file_list):
+        raise SystemExit(f"Need at least two buckets to compare (or --file-list), found: {buckets}")
 
     objects = {}
     for bucket in buckets:
@@ -107,7 +116,25 @@ def main() -> None:
             raise SystemExit(f"Bucket {bucket} does not exist")
         objects[bucket] = list_objects(client, bucket)
 
-    reference = set().union(*objects.values())
+    if args.file_list:
+        names = {
+            PurePosixPath(line.strip()).name
+            for line in Path(args.file_list).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        reference = set()
+        for name in names:
+            folder = name.split("_", 1)[0].lower()
+            reference |= {f"form-documents/{folder}/{name}",
+                          f"form-results/{folder}/{PurePosixPath(name).stem}.json"}
+        print(f"Expected: {len(names)} pages from {args.file_list} = {len(reference)} objects")
+        for bucket in buckets:
+            extra = objects[bucket] - reference
+            if extra:
+                print(f"   ℹ️  {bucket}: {len(extra)} object(s) not in the list (ignored)")
+            objects[bucket] &= reference
+    else:
+        reference = set().union(*objects.values())
     images_by_stem = {
         PurePosixPath(k).stem: PurePosixPath(k).name
         for k in reference if k.startswith("form-documents/")
@@ -120,7 +147,7 @@ def main() -> None:
               f"{sum(k.startswith('form-documents/') for k in objs):>7} "
               f"{sum(k.startswith('form-results/') for k in objs):>8} "
               f"{len(reference - objs):>8}")
-    print(f"{'(all buckets combined)':40} {len(reference):>8}")
+    print(f"{'(expected)' if args.file_list else '(all buckets combined)':40} {len(reference):>8}")
 
     mongo = MongoClient(settings.get_mongodb_uri())
     try:

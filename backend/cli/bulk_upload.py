@@ -40,8 +40,8 @@ Repeatability (--replicate K, with --temperature):
     i.e. exactly the audit run's settings); T>0 -> top_k 40, seed 42+K-1.
 
         for K in 2 3 4 5; do
-            python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive \\
-                --file-list replicate_sample.txt --temperature 0 --replicate $K \\
+            python -m cli.bulk_upload --directory /opt/bridge_images --recursive \\
+                --file-list tests/replicate_sample.txt --temperature 0 --replicate $K \\
                 --require-backend ollama-secondary --concurrency 3 --skip-existing
         done
 """

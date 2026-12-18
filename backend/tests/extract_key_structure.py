@@ -37,7 +37,8 @@ Usage:
     python -m tests.extract_key_structure --temperatures 0 0.25 0.5 0.75 1.0
 
     # Repeatability (after `bulk_upload --temperature 0 --replicate K` runs):
-    python -m tests.extract_key_structure --temperatures 0 --replicates 1 2 3 4 5
+    python -m tests.extract_key_structure --temperatures 0 --replicates 1 2 3 4 5 \
+        --file-list tests/replicate_sample.txt   # every run: the sampled pages only
 
 --temperatures reads one database per temperature (T=0 from the existing
 audit run by default, see --t0-source), re-runs the current post-processing
@@ -358,6 +359,20 @@ def export_temperature_datasets(args) -> None:
     # keyed/tagged "<T>_rKK", repeat 1 included ("t000_r01"): repeat 1 is
     # re-processed with the current agent code, and must not overwrite the
     # temperature-sweep files (llm_dataset_t000.json) an analysis was run on.
+    # --file-list: read only these pages from every run (the repeat runs only
+    # hold the page sample; the original run holds every page).
+    page_filter: Dict[str, Any] = {}
+    if args.file_list:
+        names = sorted({
+            Path(line.strip()).name
+            for line in Path(args.file_list).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        })
+        if not names:
+            raise SystemExit(f"--file-list {args.file_list} contains no file names")
+        page_filter = {"image_filename": {"$in": names}}
+        print(f"Pages: {len(names)} from {args.file_list}")
+
     for temperature, replicate in [(t, k) for t in temperatures for k in replicates]:
         rtag = f"r{replicate:02d}" if args.replicates else ""
         tkey = _temperature_key(temperature) + (f"_{rtag}" if rtag else "")
@@ -367,8 +382,13 @@ def export_temperature_datasets(args) -> None:
         else:
             db_name = settings.temperature_profile_names(temperature, replicate)[0]
         coll = client[db_name][args.collection or settings.MONGODB_DB_COLLECTION]
-        docs = list(coll.find({}, DOCUMENT_PROJECTION))
+        docs = list(coll.find(page_filter, DOCUMENT_PROJECTION))
         print(f"[T={tkey}] {db_name}: {len(docs)} document(s)")
+        if page_filter:
+            missing = set(page_filter["image_filename"]["$in"]) - {d.get("image_filename") for d in docs}
+            if missing:
+                print(f"   ⚠️  {len(missing)} listed page(s) not in this run: "
+                      f"{', '.join(sorted(missing)[:5])}{' ...' if len(missing) > 5 else ''}")
         if not docs:
             hint = f" --replicate {replicate}" if replicate != 1 else ""
             print(f"   ⚠️  no documents - skipped (has bulk_upload --temperature "
@@ -789,6 +809,15 @@ def main():
         ),
     )
     parser.add_argument(
+        "--file-list",
+        default=None,
+        help=(
+            "With --temperatures: export only these pages (one image name per "
+            "line) from every run, e.g. tests/replicate_sample.txt for the "
+            "repeat runs"
+        ),
+    )
+    parser.add_argument(
         "--temperature",
         nargs="+",
         default=None,
@@ -807,6 +836,8 @@ def main():
     if args.temperatures is not None and args.temperature is not None:
         parser.error("use either --temperatures (sweep analysis) or --temperature (audit export)")
 
+    if args.file_list is not None and args.temperatures is None:
+        parser.error("--file-list only applies together with --temperatures")
     if args.replicates is not None and args.temperatures is None:
         parser.error("--replicates only applies together with --temperatures")
     if args.temperature_output is None:
