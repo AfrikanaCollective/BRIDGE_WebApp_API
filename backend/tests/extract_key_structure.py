@@ -40,6 +40,8 @@ Usage:
     python -m tests.extract_key_structure --temperatures 0 --replicates 1 2 3 4 5 \
         --file-list tests/replicate_sample.txt   # every run: the sampled pages only
 
+    python -m tests.extract_key_structure --temperatures 0 --replicates 1 2 3 4 5 --file-list tests/replicate_sample.txt
+
 --temperatures reads one database per temperature (T=0 from the existing
 audit run by default, see --t0-source), re-runs the current post-processing
 on every stored raw_json, and writes per temperature llm_dataset_tNNN.json
