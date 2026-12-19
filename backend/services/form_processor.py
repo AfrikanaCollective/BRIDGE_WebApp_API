@@ -383,6 +383,7 @@ class FormProcessor:
         case_id: Optional[str] = None,
         save_to_storage: bool = True,
         process_with_agent: bool = True,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Process a form image through the complete pipeline.
@@ -405,6 +406,9 @@ class FormProcessor:
             case_id: Optional case ID for organization
             save_to_storage: Save results to MongoDB/MinIO
             process_with_agent: Process response with form agent
+            model: Model to request for this call only (default
+                settings.QWEN_MODEL). Used by bulk_upload --fallback-model;
+                per call, so concurrent pages are unaffected.
 
         Returns:
             dict: Complete processing result including:
@@ -449,10 +453,11 @@ class FormProcessor:
         logger.debug(f"💬 Prompt: {prompt[:100]}...")
 
         # ==================== STEP 3: SEND TO LLM ====================
-        logger.info(f"🔗 Sending to Qwen: {settings.QWEN_SERVICE_URL} (model={settings.QWEN_MODEL})")
+        requested_model = model or settings.QWEN_MODEL
+        logger.info(f"🔗 Sending to Qwen: {settings.QWEN_SERVICE_URL} (model={requested_model})")
 
         start_time = datetime.now(UTC)
-        result = await self._call_qwen_api(image_path, prompt)
+        result = await self._call_qwen_api(image_path, prompt, model=requested_model)
         llm_elapsed = (datetime.now(UTC) - start_time).total_seconds()
 
         if "error" in result:
@@ -466,15 +471,15 @@ class FormProcessor:
         # usually back after a short wait.
         if settings.AUDIT_PROFILE_ACTIVE:
             served_model = result.get("model")
-            if served_model != settings.QWEN_MODEL:
+            if served_model != requested_model:
                 logger.error(
-                    f"❌ Served model mismatch: requested {settings.QWEN_MODEL}, "
+                    f"❌ Served model mismatch: requested {requested_model}, "
                     f"served {served_model} (gateway failover) - result discarded"
                 )
                 return {
                     "error": "Served model mismatch",
                     "details": (
-                        f"requested {settings.QWEN_MODEL}, served {served_model}"
+                        f"requested {requested_model}, served {served_model}"
                     ),
                     "status": None,
                     "retryable": True,
@@ -628,6 +633,7 @@ class FormProcessor:
         image_path: Path,
         prompt: str,
         timeout: int = 900,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Call the LLM gateway with image and prompt.
@@ -668,7 +674,7 @@ class FormProcessor:
                 data = aiohttp.FormData()
                 data.add_field("image", f, filename=image_path.name)
                 data.add_field("prompt", prompt)
-                data.add_field("model", settings.QWEN_MODEL)
+                data.add_field("model", model or settings.QWEN_MODEL)
                 # Temperature-sweep runs only (settings.apply_temperature_profile);
                 # None in production, so no extra fields are sent.
                 for name, value in (settings.LLM_SAMPLING_OPTIONS or {}).items():

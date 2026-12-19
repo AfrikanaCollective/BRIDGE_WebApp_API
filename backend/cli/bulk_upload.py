@@ -13,6 +13,7 @@ Usage:
     python -m cli.bulk_upload --directory /opt/bridge_images --audit --skip-existing
     python -m cli.bulk_upload --directory /opt/bridge_images --temperature 0.5 --skip-existing
     python -m cli.bulk_upload --directory /opt/bridge_images --recursive --skip-existing --resize-width 1500
+    python -m cli.bulk_upload --directory /opt/bridge_images --recursive --skip-existing --resize-width 1500 --fallback-model
 
 Resizing like the web form (--resize-width W):
     The web upload route shrinks every page to 1500 px wide before extraction;
@@ -22,6 +23,15 @@ Resizing like the web form (--resize-width W):
     and their records are updated in place (records are keyed by filename).
     The resized image, not the original, is what gets stored in MinIO - as with
     the web form.
+
+Fallback model (--fallback-model [MODEL], production only):
+    A page "fails" either with a gateway error that survives --max-retries, or
+    with an answer from which nothing could be extracted (stored with status
+    "failed"). The second kind is not retried: at T=0 the same image gets the
+    same answer. With --fallback-model, a page that fails either way is
+    processed once more with MODEL (bare flag: QWEN_MODEL_COMPARE from .env),
+    and its record is updated in place. The record's `model` field shows which
+    model answered; the run summary lists the pages the fallback rescued.
 
 Temperature-sweep error analysis (--temperature T):
     Runs QWEN_MODEL_COMPARE exactly like --audit, but with explicit sampling
@@ -104,6 +114,8 @@ class UploadResult:
     error: Optional[str] = None
     form_type: Optional[str] = None
     skipped: bool = False
+    model: Optional[str] = None          # model that produced the stored result
+    fallback_used: bool = False
 
 
 @dataclass
@@ -115,6 +127,7 @@ class BulkUploadSummary:
     skipped_files: int
     total_processing_time_seconds: float
     errors: List[str] = field(default_factory=list)
+    fallback_rescued: List[str] = field(default_factory=list)
 
 
 class BulkUploadCLI:
@@ -131,6 +144,8 @@ class BulkUploadCLI:
         # Width (px) to resize each page to before extraction, as the web
         # upload route does (1500); None sends the original image.
         self.resize_width: Optional[int] = None
+        # Model for a second attempt at pages that fail (None: no fallback).
+        self.fallback_model: Optional[str] = None
 
     # ==================== SERVICE LIFECYCLE ====================
 
@@ -351,9 +366,40 @@ class BulkUploadCLI:
         resolved_form_type: str,
         max_retries: int,
     ) -> UploadResult:
-        """Run FormProcessor on image_path (file_path, or its resized copy)."""
+        """Run the page with the main model; if it fails and a fallback model
+        is set, run it once more with that model."""
+        res = await self._attempt(file_path, image_path, resolved_form_type, max_retries)
+        if res.success or not self.fallback_model:
+            return res
+        logger.warning(
+            f"🔁 {file_path.name} failed with {settings.QWEN_MODEL} ({res.error}); "
+            f"retrying with fallback model {self.fallback_model}"
+        )
+        fb = await self._attempt(
+            file_path, image_path, resolved_form_type, max_retries,
+            model=self.fallback_model,
+        )
+        fb.fallback_used = True
+        if fb.success:
+            logger.info(f"✅ {file_path.name} rescued by fallback model {self.fallback_model}")
+        else:
+            fb.error = f"{res.error}; fallback {self.fallback_model}: {fb.error}"
+        return fb
+
+    async def _attempt(
+        self,
+        file_path: Path,
+        image_path: Path,
+        resolved_form_type: str,
+        max_retries: int,
+        model: Optional[str] = None,
+    ) -> UploadResult:
+        """Run FormProcessor on image_path (file_path, or its resized copy),
+        retrying transient gateway errors. A result from which nothing was
+        extracted (coverage 0, stored as "failed") counts as a failure."""
         assert self.form_processor is not None, "_init_services must be called first"
         last_error: Optional[str] = None
+        model_used = model or settings.QWEN_MODEL
 
         for attempt in range(max_retries):
             try:
@@ -361,6 +407,7 @@ class BulkUploadCLI:
                     image_path=str(image_path),
                     form_type=resolved_form_type,
                     save_to_storage=True,
+                    model=model,
                 )
             except Exception as e:
                 last_error = str(e)
@@ -370,12 +417,17 @@ class BulkUploadCLI:
                 continue
 
             if "error" not in result:
+                # Same rule StorageService uses to store status "failed".
+                nothing_extracted = result.get("coverage", 0.0) == 0.0
                 return UploadResult(
                     file_path=file_path,
-                    success=True,
+                    success=not nothing_extracted,
                     processing_id=result.get("mongo_id"),
-                    status="completed",
+                    status="failed" if nothing_extracted else "completed",
+                    error=("Nothing extracted (record stored as failed)"
+                           if nothing_extracted else None),
                     form_type=resolved_form_type,
+                    model=result.get("model") or model_used,
                 )
 
             last_error = result.get("error", "unknown error")
@@ -400,6 +452,7 @@ class BulkUploadCLI:
             success=False,
             error=last_error,
             form_type=resolved_form_type,
+            model=model_used,
         )
 
     # ==================== FILE DISCOVERY ====================
@@ -582,7 +635,10 @@ class BulkUploadCLI:
             failed_uploads=sum(1 for r in self.results if not r.success),
             skipped_files=sum(1 for r in self.results if r.skipped),
             total_processing_time_seconds=elapsed,
-            errors=[str(r.error) for r in self.results if r.error is not None and not r.skipped],
+            errors=[f"{r.file_path.name}: {r.error}" for r in self.results
+                    if r.error is not None and not r.skipped],
+            fallback_rescued=[r.file_path.name for r in self.results
+                              if r.fallback_used and r.success],
         )
 
         self._display_summary(summary)
@@ -629,9 +685,13 @@ class BulkUploadCLI:
         file_list: Optional[set] = None,
         require_backend: Optional[str] = None,
         resize_width: Optional[int] = None,
+        fallback_model: Optional[str] = None,
     ) -> None:
         """Initialise services, run processing, and always close services."""
         self.resize_width = resize_width
+        self.fallback_model = fallback_model
+        if fallback_model:
+            logger.info(f"   Fallback model: {fallback_model} (for pages that fail with {settings.QWEN_MODEL})")
         if resize_width:
             logger.info(f"   Resize width: {resize_width}px (as the web upload route)")
         if temperature is not None:
@@ -693,6 +753,11 @@ class BulkUploadCLI:
         if summary.skipped_files > 0:
             logger.info(f"ℹ️  Skipped {summary.skipped_files} already-processed files")
 
+        if summary.fallback_rescued:
+            logger.info(f"🔁 Rescued by the fallback model ({len(summary.fallback_rescued)}):")
+            for name in summary.fallback_rescued:
+                logger.info(f"   - {name}")
+
         logger.info("=" * 80)
 
 
@@ -719,7 +784,8 @@ def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
     if result.skipped:
         logger.info(f"⊘ {prefix} — skipped")
     elif result.success:
-        logger.info(f"✅ {prefix} — ok (ID: {result.processing_id})")
+        via = f" via fallback {result.model}" if result.fallback_used else ""
+        logger.info(f"✅ {prefix} — ok{via} (ID: {result.processing_id})")
     else:
         logger.error(f"❌ {prefix} — {result.error}")
 
@@ -886,6 +952,16 @@ def _read_file_list(path: Path) -> set:
         "does (1500). Default: send the original image."
     ),
 )
+@click.option(
+    "--fallback-model",
+    is_flag=False,
+    flag_value="__compare__",
+    default=None,
+    help=(
+        "Process pages that fail with QWEN_MODEL once more with this model "
+        "(bare flag: QWEN_MODEL_COMPARE from .env). Production runs only."
+    ),
+)
 def bulk_upload(
     directory: Optional[str],
     file: Optional[str],
@@ -905,6 +981,7 @@ def bulk_upload(
     file_list: Optional[str],
     require_backend: Optional[str],
     resize_width: Optional[int],
+    fallback_model: Optional[str],
 ) -> None:
     """
     Bulk process form images directly via the LLM gateway.
@@ -964,6 +1041,21 @@ def bulk_upload(
         if seed is None:
             seed = 42 if temperature == 0 else 42 + (replicate or 1) - 1
 
+    if fallback_model:
+        if audit or temperature is not None:
+            click.echo("❌ Error: --fallback-model is for production runs only "
+                       "(not with --audit or --temperature)")
+            sys.exit(1)
+        if fallback_model == "__compare__":
+            fallback_model = (settings.QWEN_MODEL_COMPARE or "").strip()
+            if not fallback_model:
+                click.echo("❌ Error: --fallback-model without a value needs "
+                           "QWEN_MODEL_COMPARE in backend/.env")
+                sys.exit(1)
+        if fallback_model == settings.QWEN_MODEL:
+            click.echo(f"❌ Error: --fallback-model is the main model ({fallback_model})")
+            sys.exit(1)
+
     names = None
     if file_list:
         names = _read_file_list(Path(file_list))
@@ -994,6 +1086,7 @@ def bulk_upload(
                 file_list=names,
                 require_backend=require_backend,
                 resize_width=resize_width,
+                fallback_model=fallback_model,
             )
         )
     except KeyboardInterrupt:
