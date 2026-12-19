@@ -3,15 +3,25 @@
 CLI utility for bulk uploading and processing form images directly via the LLM gateway.
 
 Usage:
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --recursive
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --skip-existing
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --skip-existing --skip-failed
-    python -m backend.cli.bulk_upload --file /opt/bridge_images/form_001.png --form-type ITF
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --concurrency 5 --max-retries 4
-    python -m backend.cli.bulk_upload --file /opt/bridge_images/NAR_72001218_page_1.png --form-type NAR --max-retries 3
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --audit --skip-existing
-    python -m backend.cli.bulk_upload --directory /opt/bridge_images --temperature 0.5 --skip-existing
+    python -m cli.bulk_upload --directory /opt/bridge_images
+    python -m cli.bulk_upload --directory /opt/bridge_images --recursive
+    python -m cli.bulk_upload --directory /opt/bridge_images --skip-existing
+    python -m cli.bulk_upload --directory /opt/bridge_images --skip-existing --skip-failed
+    python -m cli.bulk_upload --file /opt/bridge_images/form_001.png --form-type ITF
+    python -m cli.bulk_upload --directory /opt/bridge_images --concurrency 5 --max-retries 4
+    python -m cli.bulk_upload --file /opt/bridge_images/NAR_72001218_page_1.png --form-type NAR --max-retries 3
+    python -m cli.bulk_upload --directory /opt/bridge_images --audit --skip-existing
+    python -m cli.bulk_upload --directory /opt/bridge_images --temperature 0.5 --skip-existing
+    python -m cli.bulk_upload --directory /opt/bridge_images --recursive --skip-existing --resize-width 1500
+
+Resizing like the web form (--resize-width W):
+    The web upload route shrinks every page to 1500 px wide before extraction;
+    this CLI sends the original scan unless --resize-width is given. Pages that
+    fail at full resolution (status "failed": nothing extracted) usually succeed
+    resized. With --skip-existing only failed/missing pages are re-processed,
+    and their records are updated in place (records are keyed by filename).
+    The resized image, not the original, is what gets stored in MinIO - as with
+    the web form.
 
 Temperature-sweep error analysis (--temperature T):
     Runs QWEN_MODEL_COMPARE exactly like --audit, but with explicit sampling
@@ -51,6 +61,7 @@ import sys
 import asyncio
 import logging
 import random
+import tempfile
 from pathlib import Path
 from typing import Optional, List
 from dataclasses import dataclass, field
@@ -117,6 +128,9 @@ class BulkUploadCLI:
         self.mongo_client: Optional[MongoClient] = None
         self.minio_client: Optional[MinIOClient] = None
         self.results: List[UploadResult] = []
+        # Width (px) to resize each page to before extraction, as the web
+        # upload route does (1500); None sends the original image.
+        self.resize_width: Optional[int] = None
 
     # ==================== SERVICE LIFECYCLE ====================
 
@@ -305,12 +319,46 @@ class BulkUploadCLI:
             )
 
         assert self.form_processor is not None, "_init_services must be called first"
+
+        if self.resize_width:
+            # Same steps as the web route's simple resize: RGB, LANCZOS to the
+            # target width, saved as PNG under the stored name (the resolved
+            # name, as without resizing) so the record and --skip-existing
+            # lookups are unchanged.
+            with tempfile.TemporaryDirectory(prefix="bulk_resize_") as tmp:
+                try:
+                    resized = await asyncio.to_thread(
+                        _resize_to_width, file_path, self.resize_width, Path(tmp)
+                    )
+                except Exception as e:
+                    return UploadResult(
+                        file_path=file_path,
+                        success=False,
+                        error=f"Resize failed: {e}",
+                        form_type=resolved_form_type,
+                    )
+                return await self._process_with_retries(
+                    file_path, resized, resolved_form_type, max_retries
+                )
+        return await self._process_with_retries(
+            file_path, file_path, resolved_form_type, max_retries
+        )
+
+    async def _process_with_retries(
+        self,
+        file_path: Path,
+        image_path: Path,
+        resolved_form_type: str,
+        max_retries: int,
+    ) -> UploadResult:
+        """Run FormProcessor on image_path (file_path, or its resized copy)."""
+        assert self.form_processor is not None, "_init_services must be called first"
         last_error: Optional[str] = None
 
         for attempt in range(max_retries):
             try:
                 result = await self.form_processor.process(
-                    image_path=str(file_path),
+                    image_path=str(image_path),
                     form_type=resolved_form_type,
                     save_to_storage=True,
                 )
@@ -580,8 +628,12 @@ class BulkUploadCLI:
         replicate: int = 1,
         file_list: Optional[set] = None,
         require_backend: Optional[str] = None,
+        resize_width: Optional[int] = None,
     ) -> None:
         """Initialise services, run processing, and always close services."""
+        self.resize_width = resize_width
+        if resize_width:
+            logger.info(f"   Resize width: {resize_width}px (as the web upload route)")
         if temperature is not None:
             # Implies the audit profile; must also happen before _init_services.
             settings.apply_temperature_profile(
@@ -645,6 +697,22 @@ class BulkUploadCLI:
 
 
 # ==================== HELPERS ====================
+
+def _resize_to_width(src: Path, width: int, out_dir: Path) -> Path:
+    """Resize src to `width` px wide (aspect kept) into out_dir under its
+    resolved name; mirrors AdaptivePreprocessor's simple_resize_only path."""
+    from PIL import Image
+
+    out = out_dir / src.resolve().name
+    with Image.open(src) as im:
+        img = im.convert("RGB")
+        dpi = im.info.get("dpi", (150, 150))
+    w, h = img.size
+    img = img.resize((width, int(h * width / w)), Image.Resampling.LANCZOS)
+    img.save(out, "PNG", dpi=dpi)
+    logger.info(f"   Resized {src.name}: {w}x{h} -> {img.size[0]}x{img.size[1]}")
+    return out
+
 
 def _log_file_result(result: UploadResult, idx: int, total: int) -> None:
     prefix = f"[{idx}/{total}] {result.file_path.name}"
@@ -809,6 +877,15 @@ def _read_file_list(path: Path) -> set:
         "e.g. ollama-secondary); others are discarded and retried."
     ),
 )
+@click.option(
+    "--resize-width",
+    type=click.IntRange(min=100),
+    default=None,
+    help=(
+        "Resize each page to this width (px) before extraction, as the web form "
+        "does (1500). Default: send the original image."
+    ),
+)
 def bulk_upload(
     directory: Optional[str],
     file: Optional[str],
@@ -827,6 +904,7 @@ def bulk_upload(
     replicate: Optional[int],
     file_list: Optional[str],
     require_backend: Optional[str],
+    resize_width: Optional[int],
 ) -> None:
     """
     Bulk process form images directly via the LLM gateway.
@@ -915,6 +993,7 @@ def bulk_upload(
                 replicate=replicate or 1,
                 file_list=names,
                 require_backend=require_backend,
+                resize_width=resize_width,
             )
         )
     except KeyboardInterrupt:
